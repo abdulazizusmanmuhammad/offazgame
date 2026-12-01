@@ -69,6 +69,7 @@ export function createEightBallPoolState(players, { startedAt = Date.now() } = {
     playerId: player.id,
     playerName: player.name,
     avatarUrl: player.avatarUrl ?? null,
+    customization: player.customization ?? {},
     group: null,
   }));
 

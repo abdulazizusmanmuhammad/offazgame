@@ -23,16 +23,21 @@ function MatchRow({ match, onOpenProfile }) {
 }
 
 function CoinTransactionRow({ transaction }) {
-  const reason = transaction.reason === "match_win" ? "Match win reward" : "Draw bonus";
+  const reason = transaction.reason === "match_win" ? "Match win reward"
+    : transaction.reason === "match_draw" ? "Draw bonus"
+      : transaction.reason === "shop_purchase" ? `Shop purchase · ${transaction.itemName ?? "Cosmetic"}`
+        : transaction.reason === "daily_challenge" ? "Daily challenge reward"
+          : transaction.reason === "milestone_reward" ? "Milestone reward" : "Coin transaction";
+  const positive = transaction.coins > 0;
   return (
     <div className="coin-transaction-row">
-      <span className="coin-transaction-icon"><Coins size={17} /></span>
+      <span className={`coin-transaction-icon${positive ? " positive" : " negative"}`}><Coins size={17} /></span>
       <div className="coin-transaction-copy">
         <strong>{reason}</strong>
-        <span>{gameName(transaction.gameId)}{transaction.opponentUsername ? ` · vs ${transaction.opponentUsername}` : ""}</span>
+        <span>{transaction.gameId ? gameName(transaction.gameId) : transaction.reason === "shop_purchase" ? "Cosmetic added to inventory" : "OFFAZGAME rewards"}{transaction.opponentUsername ? ` · vs ${transaction.opponentUsername}` : ""}</span>
         <time dateTime={new Date(transaction.createdAt).toISOString()}>{new Date(transaction.createdAt).toLocaleString()}</time>
       </div>
-      <div className="coin-transaction-amount"><strong>+{transaction.coins}</strong><span>{transaction.balanceAfter.toLocaleString()} balance</span></div>
+      <div className={`coin-transaction-amount${positive ? " positive" : " negative"}`}><strong>{positive ? "+" : ""}{transaction.coins}</strong><span>{transaction.balanceAfter.toLocaleString()} balance</span></div>
     </div>
   );
 }
@@ -99,10 +104,16 @@ export default function SocialHub({ view, account, onNeedAccount, onOpenProfile,
     const onSocialUpdated = () => setReloadKey((key) => key + 1);
     multiplayerSocket.on("social:updated", onSocialUpdated);
     multiplayerSocket.on("presence:updated", onSocialUpdated);
+    if (view === "history") {
+      multiplayerSocket.on("wallet:updated", onSocialUpdated);
+      multiplayerSocket.on("shop:updated", onSocialUpdated);
+    }
     return () => {
       active = false;
       multiplayerSocket.off("social:updated", onSocialUpdated);
       multiplayerSocket.off("presence:updated", onSocialUpdated);
+      multiplayerSocket.off("wallet:updated", onSocialUpdated);
+      multiplayerSocket.off("shop:updated", onSocialUpdated);
     };
   }, [accountId, view, reloadKey]);
 

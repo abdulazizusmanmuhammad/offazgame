@@ -63,6 +63,9 @@ export default function Ludo({
   const [selectedToken, setSelectedToken] = useState(null);
   const [busy, setBusy] = useState(false);
   const currentPlayer = game.players.find((player) => player.playerId === game.currentPlayerId);
+  const localCustomization = game.players.find((player) => player.playerId === playerId)?.customization ?? {};
+  const boardTheme = localCustomization["board-theme"];
+  const diceSkin = localCustomization["dice-skin"];
   const isMyTurn = connected && game.status === "playing" && game.currentPlayerId === playerId;
   const canChoose = isMyTurn && game.phase === "move";
   const legalTokens = useMemo(() => new Set(game.legalTokenIndexes), [game.legalTokenIndexes]);
@@ -88,6 +91,7 @@ export default function Ludo({
   const trackByCell = new Map(TRACK.map(([row, column], index) => [key(row, column), index]));
   const homeByCell = new Map(Object.entries(HOME_PATHS).flatMap(([color, path]) => path.map(([row, column]) => [key(row, column), color])));
   const winner = game.players.find((player) => player.playerId === game.winnerPlayerId);
+  const victoryEffect = winner?.customization?.["victory-effect"];
   const abandoned = game.players.find((player) => player.playerId === game.abandonedPlayerId);
 
   const roll = async () => {
@@ -137,7 +141,7 @@ export default function Ludo({
           const finished = player.tokens.filter((token) => token === 58).length;
           return (
             <article className={`ludo-player ${player.color}${isCurrent ? " active" : ""}${player.playerId === playerId ? " you" : ""}`} key={player.playerId}>
-              <PlayerAvatar player={{ username: player.playerName, avatarUrl: player.avatarUrl }} className="ludo-avatar" />
+              <PlayerAvatar player={{ username: player.playerName, avatarUrl: player.avatarUrl, customization: player.customization }} className="ludo-avatar" />
               <div className="ludo-player-copy"><strong>{player.playerName}{player.playerId === playerId ? " (You)" : ""}</strong><small>{finished}/4 tokens home</small></div>
               {isCurrent && <span className="ludo-turn-chip">TURN</span>}
               <span className="ludo-pips" aria-label={`${4 - finished} tokens remaining`}>{player.tokens.map((token, index) => <i key={index} className={token === 58 ? "finished" : ""} />)}</span>
@@ -147,7 +151,7 @@ export default function Ludo({
       </div>
 
       <div className="ludo-play-area">
-        <div className="ludo-board-frame">
+        <div className={`ludo-board-frame${boardTheme ? " themed" : ""}`} style={boardTheme ? { "--ludo-board-theme": boardTheme.background, "--ludo-board-accent": boardTheme.accent } : undefined}>
           <div className="ludo-board" role="grid" aria-label="Ludo board, 15 by 15 squares">
             {Array.from({ length: 15 * 15 }, (_, index) => {
               const row = Math.floor(index / 15);
@@ -194,7 +198,7 @@ export default function Ludo({
         </div>
 
         <aside className="ludo-side-panel">
-          <div key={game.turnCount} className={`ludo-die ${game.turnCount > 0 ? "rolling" : ""}`} aria-label={`Dice ${game.dieValue ?? game.lastRoll?.value ?? "not rolled"}`}>
+          <div key={game.turnCount} className={`ludo-die ${game.turnCount > 0 ? "rolling" : ""}${diceSkin ? " themed" : ""}`} style={diceSkin ? { "--ludo-dice-theme": diceSkin.background, "--ludo-dice-accent": diceSkin.accent } : undefined} aria-label={`Dice ${game.dieValue ?? game.lastRoll?.value ?? "not rolled"}`}>
             {game.dieValue ?? game.lastRoll?.value ?? "?"}
           </div>
           {game.status === "playing" ? (
@@ -206,7 +210,7 @@ export default function Ludo({
             </>
           ) : (
             <>
-              <div className={`ludo-result ${winner ? "won" : "abandoned"}`}>{winner ? <Crown size={17} /> : <Flag size={16} />}{winner ? `${winner.playerName} wins` : "Match abandoned"}</div>
+              <div className={`ludo-result ${winner ? "won" : "abandoned"}`}>{winner ? victoryEffect?.icon ?? <Crown size={17} /> : <Flag size={16} />}{winner ? `${winner.playerName} wins${victoryEffect ? ` · ${victoryEffect.name}` : ""}` : "Match abandoned"}</div>
               <p className="ludo-instruction">{game.rematchVotes.length} of {game.players.length} rematch votes received.</p>
               <button type="button" className="ludo-action primary" onClick={onRematch} disabled={!connected || game.rematchVotes.includes(playerId)}><RotateCcw size={16} />{game.rematchVotes.includes(playerId) ? "Rematch requested" : "Request rematch"}</button>
               <button type="button" className="ludo-action subtle" onClick={onFindAnother} disabled={!connected}><Search size={15} /> Find another player</button>

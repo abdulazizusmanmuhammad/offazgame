@@ -43,6 +43,7 @@ export function createSnakesAndLaddersState(players, { startedAt = Date.now() } 
     playerId: player.id,
     playerName: player.name,
     avatarUrl: player.avatarUrl ?? null,
+    customization: player.customization ?? {},
     color: SNAKES_AND_LADDERS_COLORS[index],
     position: 0,
     turns: 0,

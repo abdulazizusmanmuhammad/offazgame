@@ -4,6 +4,27 @@ import { requestRoomEvent } from "./multiplayer/socket.js";
 
 function PlayerAvatar({ player, className = "player-avatar" }) {
   const initials = player?.username?.slice(0, 2).toUpperCase() || "?";
+  const customization = player?.customization ?? {};
+  const avatar = customization["player-avatar"] ?? customization["animated-avatar"] ?? customization["player-icon"];
+  const frame = customization["profile-frame"];
+  const badge = customization["player-badge"];
+  const icon = avatar?.icon ?? initials;
+  if (avatar || frame || badge || customization["player-icon"]) {
+    return (
+      <span
+        className={`player-avatar-custom-shell ${className}${avatar?.animated ? " animated" : ""}`}
+        style={{ "--cosmetic-bg": avatar?.background ?? "linear-gradient(145deg,#7785b7,#30344e)", "--cosmetic-accent": frame?.accent ?? avatar?.accent ?? "#c5c9ed" }}
+        aria-label={`${player?.username ?? "Player"}'s avatar${badge ? `, ${badge.name} badge` : ""}`}
+        title={badge?.name}
+      >
+        {player?.avatarUrl
+          ? <img className="player-avatar-custom-image" src={player.avatarUrl} alt="" />
+          : <span className="player-avatar-custom-art">{icon}</span>}
+        {customization["player-icon"] && avatar && <i className="player-avatar-icon-mark">{customization["player-icon"].icon}</i>}
+        {badge && <i className="player-avatar-badge" title={badge.name}>{badge.icon}</i>}
+      </span>
+    );
+  }
   return player?.avatarUrl
     ? <img className={className} src={player.avatarUrl} alt={`${player.username}'s avatar`} />
     : <span className={`${className} player-avatar-fallback`} aria-label={`${player?.username ?? "Player"} avatar`}>{initials}</span>;

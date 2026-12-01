@@ -68,6 +68,7 @@ export default function EightBallPool({
   const [placementPreview, setPlacementPreview] = useState(null);
   const currentPlayer = game.players.find((player) => player.playerId === game.currentPlayerId);
   const winner = game.players.find((player) => player.playerId === game.winnerPlayerId);
+  const victoryEffect = winner?.customization?.["victory-effect"];
   const abandoned = game.players.find((player) => player.playerId === game.abandonedPlayerId);
   const cueBall = game.balls.find((ball) => ball.kind === "cue");
   const isMyTurn = connected && game.status === "playing" && game.currentPlayerId === playerId;
@@ -205,7 +206,7 @@ export default function EightBallPool({
             : null;
           return (
             <article className={`pool-player ${active ? "active" : ""} ${player.playerId === playerId ? "you" : ""}`} key={player.playerId}>
-              <PlayerAvatar player={{ username: player.playerName, avatarUrl: player.avatarUrl }} className="pool-avatar" />
+              <PlayerAvatar player={{ username: player.playerName, avatarUrl: player.avatarUrl, customization: player.customization }} className="pool-avatar" />
               <div className="pool-player-copy"><strong>{player.playerName}{player.playerId === playerId ? " (You)" : ""}</strong><small>{player.group ? `${player.group} · ${remaining} left` : "Group not assigned"}</small></div>
               {active && <span className="pool-turn-chip">AT TABLE</span>}
             </article>
@@ -312,7 +313,7 @@ export default function EightBallPool({
         </aside>
       </div>
 
-      {game.status !== "playing" && <div className="pool-match-result" role="status"><span className="pool-eyebrow">MATCH RESULT</span><strong>{winner ? `${winner.playerName} wins` : "Match abandoned"}</strong><span>{winner ? "Winner receives 50 coins and 20 ranking points when both players are signed in." : "Abandoned matches do not award coins or ranking points."}</span></div>}
+      {game.status !== "playing" && <div className={`pool-match-result${victoryEffect ? " has-effect" : ""}`} role="status"><span className="pool-eyebrow">MATCH RESULT</span><strong>{winner ? `${victoryEffect?.icon ? `${victoryEffect.icon} ` : ""}${winner.playerName} wins${victoryEffect ? ` · ${victoryEffect.name}` : ""}` : "Match abandoned"}</strong><span>{winner ? "Winner receives 50 coins and 20 ranking points when both players are signed in." : "Abandoned matches do not award coins or ranking points."}</span></div>}
       <footer className="pool-footer"><span>Solids 1–7 · Stripes 9–15 · Clear your group, then pocket the 8</span><span>Shot state is verified by the game server</span></footer>
     </section>
   );

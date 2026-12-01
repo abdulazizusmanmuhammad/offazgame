@@ -96,6 +96,7 @@
 .pool-empty-history { margin: 0; color: var(--text-muted); font-size: 9px; line-height: 1.4; }
 .pool-remaining-balls { margin: 0; color: var(--text-muted); font-size: 8px; text-align: center; }
 .pool-match-result { display: grid; justify-items: center; gap: 4px; padding: 13px; border: 1px solid rgba(83, 214, 160, 0.24); border-radius: 11px; background: rgba(29, 133, 89, 0.1); text-align: center; }
+.pool-match-result.has-effect { box-shadow: 0 0 24px rgba(150, 125, 255, 0.18), inset 0 0 24px rgba(150, 125, 255, 0.09); }
 .pool-match-result strong { color: #74e0ae; font-size: 16px; }
 .pool-match-result > span:last-child { color: var(--text-secondary); font-size: 9px; }
 .pool-footer { justify-content: space-between; gap: 10px; color: var(--text-muted); font-size: 8px; }

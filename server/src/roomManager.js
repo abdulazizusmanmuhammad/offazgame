@@ -114,7 +114,7 @@ export class RoomManager extends EventEmitter {
     this.socketMembership = new Map();
   }
 
-  createRoom(socketId, { playerName, gameId, accountId = null, avatarUrl = null } = {}) {
+  createRoom(socketId, { playerName, gameId, accountId = null, avatarUrl = null, customization = {} } = {}) {
     this.assertSocketIsAvailable(socketId);
     const name = normalizePlayerName(playerName);
     const game = typeof gameId === "string" && Object.hasOwn(gameCatalog, gameId)
@@ -136,7 +136,7 @@ export class RoomManager extends EventEmitter {
       throw new RoomError("ROOM_CODE_UNAVAILABLE", "Could not generate a room code. Try again.");
     }
 
-    const { player, resumeToken } = this.createPlayer(name, socketId, accountId, avatarUrl);
+    const { player, resumeToken } = this.createPlayer(name, socketId, accountId, avatarUrl, customization);
     const room = {
       code,
       gameId,
@@ -156,7 +156,7 @@ export class RoomManager extends EventEmitter {
     return this.makeSession(room, player, resumeToken);
   }
 
-  joinRoom(socketId, { roomCode, playerName, accountId = null, avatarUrl = null } = {}) {
+  joinRoom(socketId, { roomCode, playerName, accountId = null, avatarUrl = null, customization = {} } = {}) {
     this.assertSocketIsAvailable(socketId);
     const code = normalizeRoomCode(roomCode, this.codeLength);
     const room = this.rooms.get(code);
@@ -182,7 +182,7 @@ export class RoomManager extends EventEmitter {
       throw new RoomError("ACCOUNT_ALREADY_IN_ROOM", "This account is already in the room.");
     }
 
-    const { player, resumeToken } = this.createPlayer(name, socketId, accountId, avatarUrl);
+    const { player, resumeToken } = this.createPlayer(name, socketId, accountId, avatarUrl, customization);
     room.players.set(player.id, player);
     this.socketMembership.set(socketId, { roomCode: code, playerId: player.id });
     return this.makeSession(room, player, resumeToken);
@@ -698,7 +698,24 @@ export class RoomManager extends EventEmitter {
     if (room) this.emit("roomUpdated", { roomCode, room: this.serializeRoom(room) });
   }
 
-  createPlayer(name, socketId, accountId = null, avatarUrl = null) {
+  updatePlayerCustomization(accountId, customization) {
+    let updated = 0;
+    for (const room of this.rooms.values()) {
+      const player = [...room.players.values()].find((candidate) => candidate.accountId === accountId);
+      if (!player) continue;
+      player.customization = customization;
+      if (room.game?.players) {
+        room.game.players = room.game.players.map((gamePlayer) => gamePlayer.playerId === player.id
+          ? { ...gamePlayer, customization }
+          : gamePlayer);
+      }
+      this.notifyRoomUpdated(room.code);
+      updated += 1;
+    }
+    return updated;
+  }
+
+  createPlayer(name, socketId, accountId = null, avatarUrl = null, customization = {}) {
     const resumeToken = randomBytes(32).toString("base64url");
     return {
       resumeToken,
@@ -707,6 +724,7 @@ export class RoomManager extends EventEmitter {
         name,
         accountId,
         avatarUrl: typeof avatarUrl === "string" ? avatarUrl : null,
+        customization: customization && typeof customization === "object" ? customization : {},
         socketId,
         resumeTokenHash: hashToken(resumeToken),
         connected: true,
@@ -786,6 +804,7 @@ export class RoomManager extends EventEmitter {
         id: player.id,
         name: player.name,
         avatarUrl: player.avatarUrl,
+        customization: player.customization ?? {},
         isHost: player.id === room.hostPlayerId,
         status: player.connected ? "connected" : "reconnecting",
       })),

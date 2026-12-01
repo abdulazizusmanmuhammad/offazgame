@@ -453,8 +453,9 @@
 }
 
 .player-row {
+  position: relative;
   display: grid;
-  grid-template-columns: 9px minmax(0, 1fr) auto auto;
+  grid-template-columns: 9px 34px minmax(0, 1fr) auto auto;
   align-items: center;
   gap: 10px;
   min-height: 45px;
@@ -463,6 +464,12 @@
   border-radius: 9px;
   background: rgba(255, 255, 255, 0.02);
 }
+
+.lobby-player-avatar { width: 29px; height: 29px; font-size: 10px; }
+.room-emoji-button { display: inline-grid; width: 21px; height: 21px; place-items: center; padding: 0; border: 1px solid rgba(160, 140, 255, 0.25); border-radius: 6px; background: rgba(136, 114, 255, 0.1); font-size: 12px; cursor: pointer; }
+.room-emoji-button:hover { border-color: rgba(160, 140, 255, 0.6); background: rgba(136, 114, 255, 0.22); }
+.room-player-emoji { position: absolute; z-index: 4; top: -19px; left: 50px; display: grid; width: 30px; height: 30px; place-items: center; border: 1px solid rgba(255, 255, 255, 0.25); border-radius: 50%; background: rgba(25, 27, 43, 0.95); box-shadow: 0 5px 14px rgba(0, 0, 0, 0.35); font-size: 18px; animation: room-emoji-pop 2.3s ease both; pointer-events: none; }
+@keyframes room-emoji-pop { 0% { transform: translateY(6px) scale(0.7); opacity: 0; } 18%,75% { transform: translateY(0) scale(1); opacity: 1; } 100% { transform: translateY(-4px) scale(0.9); opacity: 0; } }
 
 .player-presence {
   width: 8px;

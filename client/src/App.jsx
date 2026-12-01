@@ -1,7 +1,7 @@
 import { useEffect, useRef, useState } from "react";
 import {
   Check, Coins, Copy, Crown, DoorOpen, Gamepad2, History, LogOut, Play, Plus,
-  Settings, Trophy, UserRound, Users, Wifi, Zap
+  Settings, Store, Trophy, UserRound, Users, Wifi, Zap
 } from "lucide-react";
 import { multiplayerSocket, requestRoomEvent } from "./multiplayer/socket.js";
 import TicTacToe from "./TicTacToe.jsx";
@@ -10,10 +10,11 @@ import Ludo from "./Ludo.jsx";
 import SnakesAndLadders from "./SnakesAndLadders.jsx";
 import EightBallPool from "./EightBallPool.jsx";
 import LoadingIndicator from "./LoadingIndicator.jsx";
-import AccountPanel from "./AccountPanel.jsx";
+import AccountPanel, { PlayerAvatar } from "./AccountPanel.jsx";
 import Leaderboard from "./Leaderboard.jsx";
 import PlayerProfile from "./PlayerProfile.jsx";
 import SocialHub from "./SocialHub.jsx";
+import CoinShop from "./CoinShop.jsx";
 import "./App.css";
 
 const SESSION_STORAGE_KEY = "offazgame.room-session";
@@ -37,6 +38,7 @@ const navigation = [
   { id: "games", label: "Games", icon: Gamepad2 },
   { id: "multiplayer", label: "Multiplayer", icon: Users },
   { id: "leaderboard", label: "Leaderboard", icon: Trophy },
+  { id: "shop", label: "Coin Shop", icon: Store },
   { id: "friends", label: "Friends", icon: Users },
   { id: "history", label: "Match History", icon: History },
   { id: "account", label: "Account", icon: UserRound },
@@ -89,6 +91,7 @@ function App() {
   const [profilePlayerId, setProfilePlayerId] = useState(null);
   const [friendRequestCount, setFriendRequestCount] = useState(0);
   const [friendNotice, setFriendNotice] = useState("");
+  const [roomEmoji, setRoomEmoji] = useState(null);
   const [gameInvitations, setGameInvitations] = useState([]);
   const [invitationBusy, setInvitationBusy] = useState(false);
   const [invitationError, setInvitationError] = useState("");
@@ -106,6 +109,12 @@ function App() {
   useEffect(() => {
     sessionRef.current = session;
   }, [session]);
+
+  useEffect(() => {
+    if (!roomEmoji) return undefined;
+    const timer = window.setTimeout(() => setRoomEmoji(null), Math.max(0, roomEmoji.expiresAt - Date.now()));
+    return () => window.clearTimeout(timer);
+  }, [roomEmoji]);
 
   useEffect(() => {
     const socket = socketRef.current;
@@ -183,6 +192,13 @@ function App() {
       setAccount((current) => current ? { ...current, coins: wallet.balance } : current);
     };
 
+    const onRoomEmoji = (emoji) => setRoomEmoji(emoji);
+
+    const onCustomizationUpdated = ({ playerId, customization } = {}) => {
+      if (!playerId || !customization) return;
+      setAccount((current) => current?.id === playerId ? { ...current, customization } : current);
+    };
+
     const onFriendRequest = (request) => {
       setFriendRequestCount((count) => count + 1);
       setFriendNotice(`${request.player.username} sent you a friend request.`);
@@ -258,6 +274,8 @@ function App() {
     socket.on("room:closed", onRoomClosed);
     socket.on("game:started", onRoomUpdated);
     socket.on("wallet:updated", onWalletUpdated);
+    socket.on("room:emoji", onRoomEmoji);
+    socket.on("player:customization:updated", onCustomizationUpdated);
     socket.on("friend:request:new", onFriendRequest);
     socket.on("friend:request:accepted", onFriendAccepted);
     socket.on("social:updated", onSocialUpdated);
@@ -277,6 +295,8 @@ function App() {
       socket.off("room:closed", onRoomClosed);
       socket.off("game:started", onRoomUpdated);
       socket.off("wallet:updated", onWalletUpdated);
+      socket.off("room:emoji", onRoomEmoji);
+      socket.off("player:customization:updated", onCustomizationUpdated);
       socket.off("friend:request:new", onFriendRequest);
       socket.off("friend:request:accepted", onFriendAccepted);
       socket.off("social:updated", onSocialUpdated);
@@ -694,6 +714,14 @@ function App() {
     }
   };
 
+  const sendRoomEmoji = async (itemId) => {
+    if (!room) return;
+    setRoomError("");
+    try {
+      await requestRoomEvent("room:send-emoji", { roomCode: room.code, itemId });
+    } catch (error) { setRoomError(error.message); }
+  };
+
   const connectedPlayers = room?.players.filter((player) => player.status === "connected").length ?? 0;
   const isHost = Boolean(room && session && room.hostPlayerId === session.playerId);
   const canStart = Boolean(
@@ -744,7 +772,7 @@ function App() {
           </div>
           <div className="header-actions">
             {account && (
-              <button className="coin-wallet-chip" type="button" onClick={() => setActiveSection("account")} aria-label={`${account.coins ?? 0} coins in wallet`}>
+              <button className="coin-wallet-chip" type="button" onClick={() => setActiveSection("shop")} aria-label={`${account.coins ?? 0} coins in wallet, open the coin shop`}>
                 <Coins size={17} /> <strong>{(account.coins ?? 0).toLocaleString()}</strong> <span>coins</span>
               </button>
             )}
@@ -807,6 +835,7 @@ function App() {
                 <p>
                   {activeSection === "multiplayer" && "Create a room or join friends using a room code."}
                   {activeSection === "leaderboard" && "Rankings from completed matches played by signed-in players."}
+                  {activeSection === "shop" && "Spend coins earned in completed matches on player cosmetics."}
                   {activeSection === "friends" && "Connect with players and compare your results."}
                   {activeSection === "history" && "Review your saved match results."}
                   {activeSection === "account" && "Manage your OFFAZGAME player account."}
@@ -850,9 +879,11 @@ function App() {
                       {room.players.map((player) => (
                         <li className="player-row" key={player.id}>
                           <span className={`player-presence ${player.status}`} />
+                          <PlayerAvatar player={{ username: player.name, avatarUrl: player.avatarUrl, customization: player.customization }} className="player-avatar lobby-player-avatar" />
                           <span className="player-name">
                             {player.name}
                             {player.id === session?.playerId && <small>YOU</small>}
+                            {player.id === session?.playerId && player.customization?.["chat-emoji"] && <button type="button" className="room-emoji-button" onClick={() => sendRoomEmoji(player.customization["chat-emoji"].id)} aria-label={`Send ${player.customization["chat-emoji"].name}`} title={`Send ${player.customization["chat-emoji"].name}`}>{player.customization["chat-emoji"].icon}</button>}
                           </span>
                           {player.isHost && (
                             <span className="host-label"><Crown size={13} /> Host</span>
@@ -860,6 +891,7 @@ function App() {
                           <span className={`player-status ${player.status}`}>
                             {player.status === "connected" ? "Connected" : "Reconnecting"}
                           </span>
+                          {roomEmoji?.roomCode === room.code && roomEmoji.playerId === player.id && <span className="room-player-emoji" aria-label={`${roomEmoji.playerName} sent ${roomEmoji.name}`}>{roomEmoji.icon}</span>}
                         </li>
                       ))}
                     </ul>
@@ -1027,6 +1059,9 @@ function App() {
 
             {activeSection === "leaderboard" && (
               <Leaderboard account={account} onNeedAccount={goToAccount} onOpenProfile={setProfilePlayerId} />
+            )}
+            {activeSection === "shop" && (
+              <CoinShop account={account} onNeedAccount={goToAccount} />
             )}
             {activeSection === "friends" && (
               <SocialHub view="friends" account={account} onNeedAccount={goToAccount} onOpenProfile={setProfilePlayerId} onInviteFriend={inviteFriendToPlay} />

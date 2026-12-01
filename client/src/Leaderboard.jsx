@@ -103,10 +103,13 @@ export default function Leaderboard({ account, onNeedAccount, onOpenProfile }) {
     load();
     const updateEvent = rankingMode === "coins" ? "coins:leaderboard:updated" : "leaderboard:updated";
     const onUpdate = () => setReloadKey((key) => key + 1);
+    const onCosmeticUpdate = () => setReloadKey((key) => key + 1);
     multiplayerSocket.on(updateEvent, onUpdate);
+    multiplayerSocket.on("player:customization:updated", onCosmeticUpdate);
     return () => {
       active = false;
       multiplayerSocket.off(updateEvent, onUpdate);
+      multiplayerSocket.off("player:customization:updated", onCosmeticUpdate);
     };
   }, [rankingMode, gameId, period, friendsOnly, search, page, account?.id, reloadKey]);
 

@@ -3,9 +3,24 @@ import { mkdirSync } from "node:fs";
 import { dirname, resolve } from "node:path";
 import Database from "better-sqlite3";
 import { gameCatalog } from "./gameCatalog.js";
+import { SHOP_CATEGORIES, SHOP_ITEMS, getShopItem } from "./shopCatalog.js";
 
 const SESSION_LIFETIME_MS = 30 * 24 * 60 * 60 * 1000;
 const ALLOWED_PERIODS = new Set(["all-time", "weekly", "monthly"]);
+const DAILY_CHALLENGE_DEFINITIONS = Object.freeze([
+  { id: "play-one", title: "Warm-up", description: "Complete one multiplayer match.", metric: "matches", target: 1, reward: 15 },
+  { id: "win-one", title: "Daily victory", description: "Win one multiplayer match.", metric: "wins", target: 1, reward: 25 },
+  { id: "play-three", title: "Game night", description: "Complete three multiplayer matches.", metric: "matches", target: 3, reward: 40 },
+]);
+const MILESTONE_DEFINITIONS = Object.freeze([
+  { id: "first-win", title: "First victory", description: "Record your first ranked win.", metric: "wins", target: 1, reward: 25 },
+  { id: "ten-matches", title: "Regular player", description: "Complete ten ranked matches.", metric: "matches", target: 10, reward: 50 },
+  { id: "twenty-five-wins", title: "Arena legend", description: "Win twenty-five ranked matches.", metric: "wins", target: 25, reward: 150 },
+]);
+
+function utcDateKey(timestamp) {
+  return new Date(timestamp).toISOString().slice(0, 10);
+}
 
 export class AccountError extends Error {
   constructor(code, message) {
@@ -152,6 +167,33 @@ export class PlayerStore {
       );
       CREATE INDEX IF NOT EXISTS coin_transactions_player_idx ON coin_transactions(player_id, created_at DESC);
       CREATE INDEX IF NOT EXISTS coin_wallets_balance_idx ON coin_wallets(balance DESC, player_id);
+      CREATE TABLE IF NOT EXISTS player_inventory (
+        player_id TEXT NOT NULL REFERENCES players(id) ON DELETE CASCADE,
+        item_id TEXT NOT NULL,
+        purchased_at INTEGER NOT NULL,
+        PRIMARY KEY(player_id, item_id)
+      );
+      CREATE INDEX IF NOT EXISTS player_inventory_player_idx ON player_inventory(player_id, purchased_at DESC);
+      CREATE TABLE IF NOT EXISTS player_equipped_items (
+        player_id TEXT NOT NULL,
+        category TEXT NOT NULL,
+        item_id TEXT NOT NULL,
+        equipped_at INTEGER NOT NULL,
+        PRIMARY KEY(player_id, category),
+        FOREIGN KEY(player_id, item_id) REFERENCES player_inventory(player_id, item_id) ON DELETE CASCADE
+      );
+      CREATE TABLE IF NOT EXISTS coin_economy_transactions (
+        id TEXT PRIMARY KEY,
+        player_id TEXT NOT NULL REFERENCES players(id) ON DELETE CASCADE,
+        item_id TEXT,
+        delta INTEGER NOT NULL CHECK(delta <> 0),
+        reason TEXT NOT NULL CHECK(reason IN ('shop_purchase', 'daily_challenge', 'milestone_reward')),
+        source_key TEXT NOT NULL,
+        balance_after INTEGER NOT NULL CHECK(balance_after >= 0),
+        created_at INTEGER NOT NULL,
+        UNIQUE(player_id, source_key)
+      );
+      CREATE INDEX IF NOT EXISTS coin_economy_player_idx ON coin_economy_transactions(player_id, created_at DESC);
     `);
     this.migrateFriendshipSchema();
     const playerColumns = new Set(this.db.pragma("table_info(players)").map(({ name }) => name));
@@ -245,7 +287,10 @@ export class PlayerStore {
       .run(playerId, now);
     const player = this.db.prepare(`SELECT p.*, COALESCE(w.balance, 0) AS coins FROM players p
       LEFT JOIN coin_wallets w ON w.player_id = p.id WHERE p.id = ?`).get(playerId);
-    return { token, player: publicPlayer(player) };
+    return {
+      token,
+      player: { ...publicPlayer(player), customization: this.getPlayerCustomization(playerId) },
+    };
   }
 
   getAccountForToken(token) {
@@ -254,7 +299,9 @@ export class PlayerStore {
       FROM sessions s JOIN players p ON p.id = s.player_id
       LEFT JOIN coin_wallets w ON w.player_id = p.id
       WHERE s.token_hash = ? AND s.expires_at > ?`).get(tokenHash(token), this.now());
-    return publicPlayer(session);
+    return session
+      ? { ...publicPlayer(session), customization: this.getPlayerCustomization(session.id) }
+      : null;
   }
 
   logout(token) {
@@ -422,8 +469,8 @@ export class PlayerStore {
       page: safePage,
       pageSize: safePageSize,
       total: count.total,
-      entries: entries.map((row) => ({ ...row, avatarUrl: row.avatar_url ?? null, winPercentage: row.winPercentage })),
-      currentPlayer: currentPlayer ? { ...currentPlayer, avatarUrl: currentPlayer.avatar_url ?? null } : null,
+      entries: this.decoratePlayerRows(entries.map((row) => ({ ...row, winPercentage: row.winPercentage }))),
+      currentPlayer: currentPlayer ? this.decoratePlayerRows([currentPlayer])[0] : null,
     };
   }
 
@@ -475,7 +522,7 @@ export class PlayerStore {
       WHERE p.id <> ? AND p.username LIKE ? ESCAPE '\\'
       ORDER BY p.username COLLATE NOCASE LIMIT ?`)
       .all(playerId, playerId, playerId, playerId, playerId, playerId, `%${escaped}%`, Math.min(50, Math.max(1, limit)))
-      .map(({ avatar_url: avatarUrl, ...player }) => ({ ...player, avatarUrl: avatarUrl ?? null }));
+      .map((player) => this.decoratePlayerRows([player])[0]);
   }
 
   getWallet(playerId) {
@@ -485,15 +532,208 @@ export class PlayerStore {
     return { playerId, balance: row.balance };
   }
 
+  getEquippedItemsForPlayers(playerIds) {
+    const ids = [...new Set(playerIds.filter((id) => typeof id === "string" && id))];
+    const result = new Map(ids.map((id) => [id, {}]));
+    if (!ids.length) return result;
+    const placeholders = ids.map(() => "?").join(", ");
+    const rows = this.db.prepare(`SELECT player_id AS playerId, item_id AS itemId
+      FROM player_equipped_items WHERE player_id IN (${placeholders})`).all(...ids);
+    for (const row of rows) {
+      const item = getShopItem(row.itemId);
+      if (item) result.get(row.playerId)[item.category] = item;
+    }
+    return result;
+  }
+
+  getPlayerCustomization(playerId) {
+    return this.getEquippedItemsForPlayers([playerId]).get(playerId) ?? {};
+  }
+
+  decoratePlayerRows(players) {
+    const customizationById = this.getEquippedItemsForPlayers(players.map((player) => player.id));
+    return players.map((player) => {
+      const { avatar_url: avatarUrlFromDb, ...rest } = player;
+      return {
+        ...rest,
+        avatarUrl: player.avatarUrl ?? avatarUrlFromDb ?? null,
+        customization: customizationById.get(player.id) ?? {},
+      };
+    });
+  }
+
+  getShopSnapshot(playerId) {
+    const wallet = this.getWallet(playerId);
+    const inventoryRows = this.db.prepare(`SELECT item_id AS itemId, purchased_at AS purchasedAt
+      FROM player_inventory WHERE player_id = ? ORDER BY purchased_at DESC, item_id`).all(playerId);
+    const inventory = inventoryRows.map((row) => ({ ...getShopItem(row.itemId), purchasedAt: row.purchasedAt }));
+    const ownedIds = new Set(inventoryRows.map(({ itemId }) => itemId));
+    const equipped = this.getPlayerCustomization(playerId);
+    const equippedIds = new Set(Object.values(equipped).map(({ id }) => id));
+    return {
+      wallet,
+      categories: SHOP_CATEGORIES,
+      catalog: SHOP_ITEMS.map((item) => ({ ...item, owned: ownedIds.has(item.id), equipped: equippedIds.has(item.id) })),
+      inventory,
+      equipped,
+      dailyChallenges: this.getDailyChallenges(playerId),
+      milestones: this.getMilestones(playerId),
+    };
+  }
+
+  purchaseShopItem(playerId, itemId) {
+    const item = getShopItem(itemId);
+    if (!item) throw new AccountError("ITEM_NOT_FOUND", "That shop item is unavailable.");
+    const purchasedAt = this.now();
+    const transaction = this.db.transaction(() => {
+      const wallet = this.db.prepare("SELECT balance FROM coin_wallets WHERE player_id = ?").get(playerId);
+      if (!wallet) throw new AccountError("PLAYER_NOT_FOUND", "That player could not be found.");
+      if (this.db.prepare("SELECT 1 FROM player_inventory WHERE player_id = ? AND item_id = ?").get(playerId, item.id)) {
+        throw new AccountError("ITEM_OWNED", "You already own this item.");
+      }
+      if (wallet.balance < item.price) throw new AccountError("INSUFFICIENT_COINS", "You do not have enough coins for this item.");
+      this.db.prepare("INSERT INTO player_inventory(player_id, item_id, purchased_at) VALUES (?, ?, ?)")
+        .run(playerId, item.id, purchasedAt);
+      this.db.prepare(`UPDATE coin_wallets SET balance = balance - ?, updated_at = ?
+        WHERE player_id = ? AND balance >= ?`).run(item.price, purchasedAt, playerId, item.price);
+      const balanceAfter = this.db.prepare("SELECT balance FROM coin_wallets WHERE player_id = ?").get(playerId).balance;
+      this.db.prepare(`INSERT INTO coin_economy_transactions
+        (id, player_id, item_id, delta, reason, source_key, balance_after, created_at)
+        VALUES (?, ?, ?, ?, 'shop_purchase', ?, ?, ?)`)
+        .run(randomUUID(), playerId, item.id, -item.price, `purchase:${item.id}`, balanceAfter, purchasedAt);
+      return { wallet: { playerId, balance: balanceAfter }, item };
+    });
+    return transaction.immediate();
+  }
+
+  equipShopItem(playerId, itemId) {
+    const item = getShopItem(itemId);
+    if (!item) throw new AccountError("ITEM_NOT_FOUND", "That shop item is unavailable.");
+    const equippedAt = this.now();
+    const transaction = this.db.transaction(() => {
+      if (!this.db.prepare("SELECT 1 FROM player_inventory WHERE player_id = ? AND item_id = ?").get(playerId, itemId)) {
+        throw new AccountError("ITEM_NOT_OWNED", "Purchase this item before equipping it.");
+      }
+      this.db.prepare(`INSERT INTO player_equipped_items(player_id, category, item_id, equipped_at)
+        VALUES (?, ?, ?, ?) ON CONFLICT(player_id, category) DO UPDATE SET
+        item_id = excluded.item_id, equipped_at = excluded.equipped_at`)
+        .run(playerId, item.category, item.id, equippedAt);
+      return this.getPlayerCustomization(playerId);
+    });
+    return { customization: transaction.immediate() };
+  }
+
+  ownsShopItem(playerId, itemId) {
+    return Boolean(getShopItem(itemId)
+      && this.db.prepare("SELECT 1 FROM player_inventory WHERE player_id = ? AND item_id = ?").get(playerId, itemId));
+  }
+
+  getDailyChallenges(playerId) {
+    const now = this.now();
+    const date = utcDateKey(now);
+    const start = Date.parse(`${date}T00:00:00.000Z`);
+    const progress = this.db.prepare(`SELECT COUNT(*) AS matches,
+        COALESCE(SUM(mp.outcome = 'win'), 0) AS wins
+      FROM match_players mp JOIN matches m ON m.id = mp.match_id
+      WHERE mp.player_id = ? AND m.finished_at >= ? AND m.finished_at <= ?`)
+      .get(playerId, start, now);
+    const claims = new Set(this.db.prepare(`SELECT source_key FROM coin_economy_transactions
+      WHERE player_id = ? AND reason = 'daily_challenge' AND source_key LIKE ?`)
+      .all(playerId, `daily:${date}:%`).map(({ source_key: sourceKey }) => sourceKey));
+    return DAILY_CHALLENGE_DEFINITIONS.map((challenge) => {
+      const current = progress[challenge.metric];
+      const claimed = claims.has(`daily:${date}:${challenge.id}`);
+      return { ...challenge, date, progress: current, claimed, available: current >= challenge.target && !claimed };
+    });
+  }
+
+  claimDailyChallenge(playerId, challengeId) {
+    const challenge = DAILY_CHALLENGE_DEFINITIONS.find(({ id }) => id === challengeId);
+    if (!challenge) throw new AccountError("CHALLENGE_NOT_FOUND", "That daily challenge is unavailable.");
+    const now = this.now();
+    const date = utcDateKey(now);
+    const sourceKey = `daily:${date}:${challenge.id}`;
+    const transaction = this.db.transaction(() => {
+      const start = Date.parse(`${date}T00:00:00.000Z`);
+      const progress = this.db.prepare(`SELECT COUNT(*) AS matches,
+          COALESCE(SUM(mp.outcome = 'win'), 0) AS wins
+        FROM match_players mp JOIN matches m ON m.id = mp.match_id
+        WHERE mp.player_id = ? AND m.finished_at >= ? AND m.finished_at <= ?`)
+        .get(playerId, start, now);
+      if (progress[challenge.metric] < challenge.target) {
+        throw new AccountError("CHALLENGE_INCOMPLETE", "Complete the challenge in multiplayer matches before claiming it.");
+      }
+      if (this.db.prepare("SELECT 1 FROM coin_economy_transactions WHERE player_id = ? AND source_key = ?").get(playerId, sourceKey)) {
+        throw new AccountError("REWARD_CLAIMED", "You already claimed this daily challenge.");
+      }
+      this.db.prepare("UPDATE coin_wallets SET balance = balance + ?, updated_at = ? WHERE player_id = ?")
+        .run(challenge.reward, now, playerId);
+      const balanceAfter = this.db.prepare("SELECT balance FROM coin_wallets WHERE player_id = ?").get(playerId)?.balance;
+      if (!Number.isInteger(balanceAfter)) throw new AccountError("PLAYER_NOT_FOUND", "That player could not be found.");
+      this.db.prepare(`INSERT INTO coin_economy_transactions
+        (id, player_id, item_id, delta, reason, source_key, balance_after, created_at)
+        VALUES (?, ?, NULL, ?, 'daily_challenge', ?, ?, ?)`)
+        .run(randomUUID(), playerId, challenge.reward, sourceKey, balanceAfter, now);
+      return { wallet: { playerId, balance: balanceAfter }, challenge: { ...challenge, date } };
+    });
+    return transaction.immediate();
+  }
+
+  getMilestones(playerId) {
+    const totals = this.db.prepare(`SELECT COALESCE(wins, 0) AS wins, COALESCE(matches, 0) AS matches
+      FROM ranking_totals WHERE player_id = ? AND scope_id = 'global'`).get(playerId) ?? { wins: 0, matches: 0 };
+    const claims = new Set(this.db.prepare(`SELECT source_key FROM coin_economy_transactions
+      WHERE player_id = ? AND reason = 'milestone_reward'`).all(playerId).map(({ source_key: sourceKey }) => sourceKey));
+    return MILESTONE_DEFINITIONS.map((milestone) => {
+      const progress = totals[milestone.metric];
+      const claimed = claims.has(`milestone:${milestone.id}`);
+      return { ...milestone, progress, claimed, available: progress >= milestone.target && !claimed };
+    });
+  }
+
+  claimMilestone(playerId, milestoneId) {
+    const milestone = MILESTONE_DEFINITIONS.find(({ id }) => id === milestoneId);
+    if (!milestone) throw new AccountError("MILESTONE_NOT_FOUND", "That milestone is unavailable.");
+    const now = this.now();
+    const sourceKey = `milestone:${milestone.id}`;
+    const transaction = this.db.transaction(() => {
+      const totals = this.db.prepare(`SELECT COALESCE(wins, 0) AS wins, COALESCE(matches, 0) AS matches
+        FROM ranking_totals WHERE player_id = ? AND scope_id = 'global'`).get(playerId) ?? { wins: 0, matches: 0 };
+      if (totals[milestone.metric] < milestone.target) {
+        throw new AccountError("MILESTONE_INCOMPLETE", "Reach the milestone in completed multiplayer matches before claiming it.");
+      }
+      if (this.db.prepare("SELECT 1 FROM coin_economy_transactions WHERE player_id = ? AND source_key = ?").get(playerId, sourceKey)) {
+        throw new AccountError("REWARD_CLAIMED", "You already claimed this milestone.");
+      }
+      this.db.prepare("UPDATE coin_wallets SET balance = balance + ?, updated_at = ? WHERE player_id = ?")
+        .run(milestone.reward, now, playerId);
+      const balanceAfter = this.db.prepare("SELECT balance FROM coin_wallets WHERE player_id = ?").get(playerId)?.balance;
+      if (!Number.isInteger(balanceAfter)) throw new AccountError("PLAYER_NOT_FOUND", "That player could not be found.");
+      this.db.prepare(`INSERT INTO coin_economy_transactions
+        (id, player_id, item_id, delta, reason, source_key, balance_after, created_at)
+        VALUES (?, ?, NULL, ?, 'milestone_reward', ?, ?, ?)`)
+        .run(randomUUID(), playerId, milestone.reward, sourceKey, balanceAfter, now);
+      return { wallet: { playerId, balance: balanceAfter }, milestone };
+    });
+    return transaction.immediate();
+  }
+
   getCoinHistory(playerId, limit = 50) {
-    return this.db.prepare(`SELECT ct.id, ct.player_id AS playerId, ct.match_id AS matchId,
-        ct.coins, ct.reason, ct.created_at AS createdAt, ct.balance_after AS balanceAfter,
-        m.game_id AS gameId, opponent.id AS opponentId, opponent.username AS opponentUsername
-      FROM coin_transactions ct JOIN matches m ON m.id = ct.match_id
-      JOIN match_players mine ON mine.match_id = ct.match_id AND mine.player_id = ct.player_id
-      JOIN players opponent ON opponent.id = mine.opponent_id
-      WHERE ct.player_id = ? ORDER BY ct.created_at DESC, ct.id DESC LIMIT ?`)
-      .all(playerId, Math.min(100, Math.max(1, Number.isInteger(limit) ? limit : 50)));
+    const rows = this.db.prepare(`SELECT * FROM (
+        SELECT ct.id, ct.player_id AS playerId, ct.match_id AS matchId, ct.coins, ct.reason,
+          ct.created_at AS createdAt, ct.balance_after AS balanceAfter, m.game_id AS gameId,
+          opponent.id AS opponentId, opponent.username AS opponentUsername, NULL AS itemId
+        FROM coin_transactions ct JOIN matches m ON m.id = ct.match_id
+        JOIN match_players mine ON mine.match_id = ct.match_id AND mine.player_id = ct.player_id
+        JOIN players opponent ON opponent.id = mine.opponent_id WHERE ct.player_id = ?
+        UNION ALL
+        SELECT et.id, et.player_id AS playerId, NULL AS matchId, et.delta AS coins, et.reason,
+          et.created_at AS createdAt, et.balance_after AS balanceAfter, NULL AS gameId,
+          NULL AS opponentId, NULL AS opponentUsername, et.item_id AS itemId
+        FROM coin_economy_transactions et WHERE et.player_id = ?
+      ) ORDER BY createdAt DESC, id DESC LIMIT ?`)
+      .all(playerId, playerId, Math.min(100, Math.max(1, Number.isInteger(limit) ? limit : 50)));
+    return rows.map((row) => ({ ...row, itemName: getShopItem(row.itemId)?.name ?? null }));
   }
 
   getCoinLeaderboard({ viewerId = null, search = "", page = 1, pageSize = 20 } = {}) {
@@ -520,8 +760,8 @@ export class PlayerStore {
       page: safePage,
       pageSize: safePageSize,
       total,
-      entries: entries.map(({ total: _total, avatar_url: avatarUrl, ...entry }) => ({ ...entry, avatarUrl: avatarUrl ?? null })),
-      currentPlayer: currentPlayer ? { ...currentPlayer, avatarUrl: currentPlayer.avatar_url ?? null } : null,
+      entries: this.decoratePlayerRows(entries.map(({ total: _total, ...entry }) => entry)),
+      currentPlayer: currentPlayer ? this.decoratePlayerRows([currentPlayer])[0] : null,
     };
   }
 
@@ -542,9 +782,9 @@ export class PlayerStore {
       WHERE (f.player_low_id = ? OR f.player_high_id = ?) AND f.status = 'pending' AND f.sender_id = ?
       ORDER BY f.created_at DESC`).all(playerId, playerId, playerId, playerId);
     return {
-      friends: friends.map((friend) => ({ ...friend, avatarUrl: friend.avatar_url ?? null })),
-      incoming: incoming.map((request) => ({ ...request, avatarUrl: request.avatar_url ?? null })),
-      outgoing: outgoing.map((request) => ({ ...request, avatarUrl: request.avatar_url ?? null })),
+      friends: friends.map((friend) => this.decoratePlayerRows([friend])[0]),
+      incoming: incoming.map((request) => this.decoratePlayerRows([{ ...request, id: request.playerId }])[0]),
+      outgoing: outgoing.map((request) => this.decoratePlayerRows([{ ...request, id: request.playerId }])[0]),
     };
   }
 
@@ -668,9 +908,12 @@ export class PlayerStore {
       };
     }
     const ranking = this.getLeaderboard({ gameId: "global", period: "all-time", viewerId: playerId, pageSize: 1 }).currentPlayer;
+    const level = Math.floor(global.points / 100) + 1;
     return {
-      player: publicPlayer(player),
+      player: { ...publicPlayer(player), customization: this.getPlayerCustomization(playerId) },
       ranking: ranking?.position ?? null,
+      level,
+      levelProgress: global.points % 100,
       coins: player.coins,
       totals: {
         wins: global.wins,

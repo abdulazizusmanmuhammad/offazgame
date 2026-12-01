@@ -5,6 +5,7 @@ import { Server } from "socket.io";
 import { readConfig } from "./config.js";
 import { AccountError, PlayerStore } from "./playerStore.js";
 import { RoomError, RoomManager } from "./roomManager.js";
+import { getShopItem } from "./shopCatalog.js";
 
 const INVITABLE_GAME_IDS = new Set(["tic-tac-toe", "connect-4", "ludo", "snake-and-ladders", "8-ball-pool"]);
 
@@ -97,6 +98,7 @@ export function createMultiplayerServer({ config = readConfig(), playerStore, ro
   const ludoMatchmakingQueue = new Map();
   const poolMatchmakingQueue = new Map();
   const snakesMatchmakingQueue = new Map();
+  const roomEmojiCooldowns = new Map();
   const invitationLifetimeMs = 5 * 60_000;
 
   const presenceFor = (playerId) => {
@@ -196,6 +198,7 @@ export function createMultiplayerServer({ config = readConfig(), playerStore, ro
     for (const playerId of participants) {
       io.to(`account:${playerId}`).emit("wallet:updated", store.getWallet(playerId));
       io.to(`account:${playerId}`).emit("social:updated");
+      io.to(`account:${playerId}`).emit("shop:updated");
     }
   });
 
@@ -232,6 +235,7 @@ export function createMultiplayerServer({ config = readConfig(), playerStore, ro
         gameId: payload?.gameId,
         accountId: account?.id ?? null,
         avatarUrl: account?.avatarUrl ?? null,
+        customization: account?.customization ?? {},
       });
       await currentSocket.join(result.room.code);
       rooms.notifyRoomUpdated(result.room.code);
@@ -245,6 +249,7 @@ export function createMultiplayerServer({ config = readConfig(), playerStore, ro
         playerName: account?.username ?? payload?.playerName,
         accountId: account?.id ?? null,
         avatarUrl: account?.avatarUrl ?? null,
+        customization: account?.customization ?? {},
       });
       await currentSocket.join(result.room.code);
       rooms.notifyRoomUpdated(result.room.code);
@@ -291,6 +296,7 @@ export function createMultiplayerServer({ config = readConfig(), playerStore, ro
           accountId: account?.id ?? null,
           playerName,
           avatarUrl: account?.avatarUrl ?? null,
+          customization: account?.customization ?? {},
         });
         return { queued: true };
       }
@@ -306,6 +312,7 @@ export function createMultiplayerServer({ config = readConfig(), playerStore, ro
           gameId: "ludo",
           accountId: queued.accountId,
           avatarUrl: queued.avatarUrl,
+          customization: queued.customization,
         });
         const joined = rooms.joinRoom(currentSocket.id, {
           roomCode: created.room.code,
@@ -314,6 +321,7 @@ export function createMultiplayerServer({ config = readConfig(), playerStore, ro
             : playerName,
           accountId: account?.id ?? null,
           avatarUrl: account?.avatarUrl ?? null,
+          customization: account?.customization ?? {},
         });
         await Promise.all([waitingSocket.join(created.room.code), currentSocket.join(created.room.code)]);
         const room = rooms.startRoom(waitingSocket.id, created.room.code);
@@ -333,6 +341,7 @@ export function createMultiplayerServer({ config = readConfig(), playerStore, ro
           accountId: account?.id ?? null,
           playerName,
           avatarUrl: account?.avatarUrl ?? null,
+          customization: account?.customization ?? {},
         });
         throw error;
       }
@@ -373,6 +382,7 @@ export function createMultiplayerServer({ config = readConfig(), playerStore, ro
           gameId: "8-ball-pool",
           accountId: queued.accountId,
           avatarUrl: queued.avatarUrl,
+          customization: queued.customization,
         });
         const joinName = queued.playerName.toLocaleLowerCase() === playerName.toLocaleLowerCase()
           ? `${playerName.slice(0, 18)}-${currentSocket.id.slice(0, 4)}`
@@ -382,6 +392,7 @@ export function createMultiplayerServer({ config = readConfig(), playerStore, ro
           playerName: joinName,
           accountId: account?.id ?? null,
           avatarUrl: account?.avatarUrl ?? null,
+          customization: account?.customization ?? {},
         });
         await Promise.all([waitingSocket.join(created.room.code), currentSocket.join(created.room.code)]);
         const room = rooms.startRoom(waitingSocket.id, created.room.code);
@@ -401,6 +412,7 @@ export function createMultiplayerServer({ config = readConfig(), playerStore, ro
           accountId: account?.id ?? null,
           playerName,
           avatarUrl: account?.avatarUrl ?? null,
+          customization: account?.customization ?? {},
         });
         throw error;
       }
@@ -441,6 +453,7 @@ export function createMultiplayerServer({ config = readConfig(), playerStore, ro
           gameId: "snake-and-ladders",
           accountId: queued.accountId,
           avatarUrl: queued.avatarUrl,
+          customization: queued.customization,
         });
         const joinName = queued.playerName.toLocaleLowerCase() === playerName.toLocaleLowerCase()
           ? `${playerName.slice(0, 18)}-${currentSocket.id.slice(0, 4)}`
@@ -450,6 +463,7 @@ export function createMultiplayerServer({ config = readConfig(), playerStore, ro
           playerName: joinName,
           accountId: account?.id ?? null,
           avatarUrl: account?.avatarUrl ?? null,
+          customization: account?.customization ?? {},
         });
         await Promise.all([waitingSocket.join(created.room.code), currentSocket.join(created.room.code)]);
         const room = rooms.startRoom(waitingSocket.id, created.room.code);
@@ -469,6 +483,7 @@ export function createMultiplayerServer({ config = readConfig(), playerStore, ro
           accountId: account?.id ?? null,
           playerName,
           avatarUrl: account?.avatarUrl ?? null,
+          customization: account?.customization ?? {},
         });
         throw error;
       }
@@ -505,6 +520,77 @@ export function createMultiplayerServer({ config = readConfig(), playerStore, ro
         wallet: store.getWallet(account.id),
         transactions: store.getCoinHistory(account.id, payload?.limit ?? 50),
       };
+    });
+
+    registerRequest(socket, "shop:get", (payload, currentSocket) => {
+      const account = authenticatedAccountFor(currentSocket, payload, { required: true });
+      return { shop: store.getShopSnapshot(account.id) };
+    });
+
+    registerRequest(socket, "shop:purchase", (payload, currentSocket) => {
+      const account = authenticatedAccountFor(currentSocket, payload, { required: true });
+      const result = store.purchaseShopItem(account.id, payload?.itemId);
+      const wallet = store.getWallet(account.id);
+      io.to(`account:${account.id}`).emit("wallet:updated", wallet);
+      io.to(`account:${account.id}`).emit("shop:updated");
+      io.emit("coins:leaderboard:updated");
+      return { ...result, wallet };
+    });
+
+    registerRequest(socket, "shop:equip", (payload, currentSocket) => {
+      const account = authenticatedAccountFor(currentSocket, payload, { required: true });
+      const result = store.equipShopItem(account.id, payload?.itemId);
+      rooms.updatePlayerCustomization(account.id, result.customization);
+      io.to(`account:${account.id}`).emit("shop:updated");
+      io.emit("player:customization:updated", { playerId: account.id, customization: result.customization });
+      return result;
+    });
+
+    registerRequest(socket, "room:send-emoji", (payload, currentSocket) => {
+      const account = authenticatedAccountFor(currentSocket, payload, { required: true });
+      const item = getShopItem(payload?.itemId);
+      const equippedEmoji = store.getPlayerCustomization(account.id)["chat-emoji"];
+      if (!item || item.category !== "chat-emoji" || !store.ownsShopItem(account.id, item.id) || equippedEmoji?.id !== item.id) {
+        throw new AccountError("EMOJI_NOT_OWNED", "Equip and own a chat emoji before sending it.");
+      }
+      const membership = rooms.socketMembership.get(currentSocket.id);
+      const room = membership ? rooms.rooms.get(membership.roomCode) : null;
+      const player = room?.players.get(membership.playerId);
+      if (!room || !player) throw new RoomError("NOT_IN_ROOM", "Join a room before sending an emoji.");
+      if (player.accountId !== account.id) throw new AccountError("ROOM_IDENTITY_MISMATCH", "This room session belongs to another player.");
+      const now = Date.now();
+      if (now - (roomEmojiCooldowns.get(account.id) ?? 0) < 800) {
+        throw new RoomError("EMOJI_COOLDOWN", "Wait a moment before sending another emoji.");
+      }
+      roomEmojiCooldowns.set(account.id, now);
+      io.to(room.code).emit("room:emoji", {
+        roomCode: room.code,
+        playerId: player.id,
+        playerName: player.name,
+        itemId: item.id,
+        icon: item.icon,
+        name: item.name,
+        expiresAt: now + 2_400,
+      });
+      return { sent: true };
+    });
+
+    registerRequest(socket, "shop:challenge:claim", (payload, currentSocket) => {
+      const account = authenticatedAccountFor(currentSocket, payload, { required: true });
+      const result = store.claimDailyChallenge(account.id, payload?.challengeId);
+      io.to(`account:${account.id}`).emit("wallet:updated", result.wallet);
+      io.to(`account:${account.id}`).emit("shop:updated");
+      io.emit("coins:leaderboard:updated");
+      return result;
+    });
+
+    registerRequest(socket, "shop:milestone:claim", (payload, currentSocket) => {
+      const account = authenticatedAccountFor(currentSocket, payload, { required: true });
+      const result = store.claimMilestone(account.id, payload?.milestoneId);
+      io.to(`account:${account.id}`).emit("wallet:updated", result.wallet);
+      io.to(`account:${account.id}`).emit("shop:updated");
+      io.emit("coins:leaderboard:updated");
+      return result;
     });
 
     registerRequest(socket, "coins:leaderboard", (payload, currentSocket) => {
@@ -691,6 +777,7 @@ export function createMultiplayerServer({ config = readConfig(), playerStore, ro
         playerName: account.username,
         accountId: account.id,
         avatarUrl: account.avatarUrl ?? null,
+        customization: account.customization ?? {},
       });
       await currentSocket.join(result.room.code);
       rooms.notifyRoomUpdated(result.room.code);
@@ -714,6 +801,7 @@ export function createMultiplayerServer({ config = readConfig(), playerStore, ro
       ludoMatchmakingQueue.delete(socket.id);
       poolMatchmakingQueue.delete(socket.id);
       snakesMatchmakingQueue.delete(socket.id);
+      if (socket.data.accountId) roomEmojiCooldowns.delete(socket.data.accountId);
       detachAccount(socket);
       rooms.disconnect(socket.id);
     });

@@ -179,6 +179,10 @@ export default function SnakesAndLadders({
   const lastTurn = game.lastTurn;
   const currentPlayer = game.players.find((player) => player.playerId === game.currentPlayerId);
   const winner = game.players.find((player) => player.playerId === game.winnerPlayerId);
+  const victoryEffect = winner?.customization?.["victory-effect"];
+  const localCustomization = game.players.find((player) => player.playerId === playerId)?.customization ?? {};
+  const boardTheme = localCustomization["board-theme"];
+  const diceSkin = localCustomization["dice-skin"];
   const abandoned = game.players.find((player) => player.playerId === game.abandonedPlayerId);
   const isMyTurn = connected && game.status === "playing" && game.currentPlayerId === playerId;
   const canRoll = isMyTurn && game.phase === "roll" && !rollingBusy;
@@ -273,7 +277,7 @@ export default function SnakesAndLadders({
           const active = player.playerId === game.currentPlayerId && game.status === "playing";
           return (
             <article className={`snakes-player ${player.color} ${active ? "active" : ""} ${player.playerId === playerId ? "you" : ""}`} key={player.playerId}>
-              <PlayerAvatar player={{ username: player.playerName, avatarUrl: player.avatarUrl }} className="snakes-avatar" />
+              <PlayerAvatar player={{ username: player.playerName, avatarUrl: player.avatarUrl, customization: player.customization }} className="snakes-avatar" />
               <div className="snakes-player-copy"><strong>{player.playerName}{player.playerId === playerId ? " (You)" : ""}</strong><small>{player.position ? `Square ${player.position}` : "At the starting line"} · {player.turns} turns</small></div>
               <span className="snakes-rank-number">{String(index + 1).padStart(2, "0")}</span>
               {active && <span className="snakes-turn-chip">YOUR TURN</span>}
@@ -285,7 +289,7 @@ export default function SnakesAndLadders({
       {rulesOpen && <aside className="snakes-rules"><strong>Race to square 100</strong><p>Roll once each turn. Climb when you land at a ladder's foot and slide down when you land on a snake's head. You need an exact roll to finish; an overshoot keeps you in place and passes the turn.</p></aside>}
 
       <div className="snakes-play-area">
-        <div className="snakes-board-frame">
+        <div className={`snakes-board-frame${boardTheme ? " themed" : ""}`} style={boardTheme ? { "--snakes-board-theme": boardTheme.background, "--snakes-board-accent": boardTheme.accent } : undefined}>
           <div className="snakes-board-surface">
             <div className="snakes-board" role="grid" aria-label="Snakes and Ladders board, 10 by 10 squares">
               {squares.map(({ row, column, number }) => (
@@ -310,7 +314,7 @@ export default function SnakesAndLadders({
                   const point = typeof shown === "number" ? squarePoint(shown) : shown;
                   const stacked = game.players.filter((candidate) => candidate.playerId !== player.playerId && candidate.position === player.position).length;
                   const offset = stacked ? (index % 2 ? 11 : -11) : 0;
-                  return <span className={`snakes-token ${player.color}${player.playerId === game.lastTurn?.playerId && activeTurn ? " moving" : ""}${game.lastTurn?.special?.type === "ladder" && player.playerId === game.lastTurn.playerId && activeTurn ? " climbing" : ""}${game.lastTurn?.special?.type === "snake" && player.playerId === game.lastTurn.playerId && activeTurn ? " sliding" : ""}`} key={player.playerId} style={{ left: `${(point.x / BOARD_SIZE) * 100}%`, top: `${(point.y / BOARD_SIZE) * 100}%`, "--token-color": PLAYER_COLORS[player.color], "--stack-offset": `${offset}px` }} aria-label={`${player.playerName}, square ${player.position}`}><PlayerAvatar player={{ username: player.playerName, avatarUrl: player.avatarUrl }} className="snakes-token-avatar" /><i /></span>;
+                  return <span className={`snakes-token ${player.color}${player.playerId === game.lastTurn?.playerId && activeTurn ? " moving" : ""}${game.lastTurn?.special?.type === "ladder" && player.playerId === game.lastTurn.playerId && activeTurn ? " climbing" : ""}${game.lastTurn?.special?.type === "snake" && player.playerId === game.lastTurn.playerId && activeTurn ? " sliding" : ""}`} key={player.playerId} style={{ left: `${(point.x / BOARD_SIZE) * 100}%`, top: `${(point.y / BOARD_SIZE) * 100}%`, "--token-color": PLAYER_COLORS[player.color], "--stack-offset": `${offset}px` }} aria-label={`${player.playerName}, square ${player.position}`}><PlayerAvatar player={{ username: player.playerName, avatarUrl: player.avatarUrl, customization: player.customization }} className="snakes-token-avatar" /><i /></span>;
                 })}
               </div>
             </div>
@@ -319,7 +323,7 @@ export default function SnakesAndLadders({
         </div>
 
         <aside className="snakes-control-panel">
-          <div className={`snakes-die ${activeTurn ? "rolling" : ""}`} key={game.turnCount} role="img" aria-label={`Dice result ${activeTurn ? game.lastTurn?.dieValue : game.lastTurn?.dieValue ?? "not rolled"}`}>
+          <div className={`snakes-die ${activeTurn ? "rolling" : ""}${diceSkin ? " themed" : ""}`} style={diceSkin ? { "--snakes-dice-theme": diceSkin.background, "--snakes-dice-accent": diceSkin.accent } : undefined} key={game.turnCount} role="img" aria-label={`Dice result ${activeTurn ? game.lastTurn?.dieValue : game.lastTurn?.dieValue ?? "not rolled"}`}>
             <span>{activeTurn || rollingBusy ? "✦" : game.lastTurn?.dieValue ?? "?"}</span>
             <i /><i /><i />
           </div>
@@ -334,7 +338,7 @@ export default function SnakesAndLadders({
             </>
           ) : (
             <>
-              {winner && game.phase === "finished" && <div className="snakes-victory"><div className="snakes-confetti" aria-hidden="true">{Array.from({ length: 18 }, (_, index) => <i key={index} style={{ "--confetti-index": index }} />)}</div><span><Trophy size={17} /></span><strong>{winner.playerName} wins!</strong><small>+50 coins · +20 ranking points for the winner</small></div>}
+              {winner && game.phase === "finished" && <div className={`snakes-victory${victoryEffect ? " has-effect" : ""}`}><div className="snakes-confetti" aria-hidden="true">{Array.from({ length: 18 }, (_, index) => <i key={index} style={{ "--confetti-index": index }} />)}</div><span>{victoryEffect?.icon ?? <Trophy size={17} />}</span><strong>{winner.playerName} wins!</strong><small>{victoryEffect?.name ?? "Victory celebration"} · +50 coins · +20 ranking points</small></div>}
               {game.status === "abandoned" && <div className="snakes-abandoned"><Flag size={16} /><strong>Match abandoned</strong><small>No coins or ranking points were awarded.</small></div>}
               <p className="snakes-control-hint">{game.rematchVotes.length} of {game.players.length} rematch requests</p>
               <button type="button" className="snakes-action primary" onClick={onRematch} disabled={!connected || game.phase !== "finished" || game.rematchVotes.includes(playerId)}><RotateCcw size={16} />{game.rematchVotes.includes(playerId) ? "Rematch requested" : "Request rematch"}</button>

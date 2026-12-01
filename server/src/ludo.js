@@ -45,6 +45,7 @@ export function createLudoState(players, { startedAt = Date.now() } = {}) {
     playerId: player.id,
     playerName: player.name,
     avatarUrl: player.avatarUrl ?? null,
+    customization: player.customization ?? {},
     color: colors[index],
     tokens: Array(TOKENS_PER_PLAYER).fill(-1),
   }));

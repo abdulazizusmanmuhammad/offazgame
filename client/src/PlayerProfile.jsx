@@ -39,13 +39,18 @@ export default function PlayerProfile({ playerId, account, onClose, onNeedAccoun
 
   useEffect(() => {
     const onSocialUpdated = () => { void refresh(); };
+    const onCustomizationUpdated = ({ playerId: updatedPlayerId } = {}) => {
+      if (updatedPlayerId === playerId) void refresh();
+    };
     multiplayerSocket.on("social:updated", onSocialUpdated);
     multiplayerSocket.on("presence:updated", onSocialUpdated);
+    multiplayerSocket.on("player:customization:updated", onCustomizationUpdated);
     return () => {
       multiplayerSocket.off("social:updated", onSocialUpdated);
       multiplayerSocket.off("presence:updated", onSocialUpdated);
+      multiplayerSocket.off("player:customization:updated", onCustomizationUpdated);
     };
-  }, [refresh]);
+  }, [playerId, refresh]);
 
   useEffect(() => {
     if (account?.id !== playerId) return undefined;
@@ -108,6 +113,11 @@ export default function PlayerProfile({ playerId, account, onClose, onNeedAccoun
               </div>
             </div>
             <div className="profile-wallet"><Coins size={18} /><span>Coin balance</span><strong>{visibleProfile.coins.toLocaleString()}</strong></div>
+            <div className="profile-cosmetics" aria-label="Equipped player cosmetics">
+              <span><b>LV {visibleProfile.level}</b> Level</span>
+              {Object.values(visibleProfile.player.customization ?? {}).map((item) => <span key={item.id} title={item.description}>{item.icon} {item.name}</span>)}
+              {!Object.keys(visibleProfile.player.customization ?? {}).length && <span>Default look · equip cosmetics in the Coin Shop</span>}
+            </div>
             {account?.id !== playerId && (
               <div className="profile-friend-actions">
                 {friendship?.status === "accepted" ? (
@@ -137,6 +147,7 @@ export default function PlayerProfile({ playerId, account, onClose, onNeedAccoun
               <div><strong>{visibleProfile.totals.draws}</strong><span>Draws</span></div>
               <div><strong>{visibleProfile.totals.winPercentage}%</strong><span>Win rate</span></div>
               <div><strong>{visibleProfile.totals.points}</strong><span>Points</span></div>
+              <div><strong>Lv {visibleProfile.level}</strong><span>Level</span></div>
             </div>
             <p className="profile-favourite"><span>Favourite game</span><strong>{visibleProfile.favouriteGameId ? gameName(visibleProfile.favouriteGameId) : "No matches yet"}</strong></p>
             <div className="profile-section">
