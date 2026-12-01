@@ -1,0 +1,237 @@
+.tic-tac-toe {
+  display: grid;
+  gap: 16px;
+  margin-top: 20px;
+  padding: 20px;
+  border: 1px solid rgba(148, 127, 255, 0.22);
+  border-radius: 14px;
+  background:
+    radial-gradient(ellipse at 80% 0%, rgba(108, 91, 255, 0.12), transparent 42%),
+    rgba(12, 15, 27, 0.68);
+}
+
+.tic-tac-toe-heading,
+.tic-tac-toe-players,
+.tic-player,
+.tic-rematch {
+  display: flex;
+  align-items: center;
+}
+
+.tic-tac-toe-heading {
+  justify-content: space-between;
+  gap: 14px;
+}
+
+.tic-tac-toe-eyebrow {
+  color: #a795ff;
+  font-size: 9px;
+  font-weight: 750;
+  letter-spacing: 1.3px;
+}
+
+.tic-tac-toe-heading h3 {
+  margin: 4px 0 0;
+  color: var(--text-primary);
+  font-size: 18px;
+}
+
+.tic-tac-toe-status {
+  margin: 0;
+  color: var(--text-secondary);
+  font-size: 12px;
+  font-weight: 650;
+  text-align: right;
+}
+
+.tic-tac-toe-status.playing {
+  color: #c9baff;
+}
+
+.tic-tac-toe-status.won {
+  color: #58d7a4;
+}
+
+.tic-tac-toe-status.draw,
+.tic-tac-toe-status.abandoned {
+  color: #e3a34c;
+}
+
+.tic-tac-toe-players {
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.tic-player {
+  min-width: 0;
+  gap: 8px;
+  padding: 8px 10px;
+  border: 1px solid var(--border);
+  border-radius: 9px;
+  background: rgba(255, 255, 255, 0.025);
+}
+
+.tic-player.you {
+  border-color: rgba(152, 125, 255, 0.36);
+}
+
+.tic-player-mark {
+  display: grid;
+  width: 25px;
+  height: 25px;
+  flex: 0 0 auto;
+  place-items: center;
+  border-radius: 7px;
+  background: rgba(255, 255, 255, 0.06);
+  font-size: 15px;
+  font-weight: 800;
+}
+
+.tic-player-mark.x,
+.tic-square.x {
+  color: #b9a5ff;
+}
+
+.tic-player-mark.o,
+.tic-square.o {
+  color: #63d7c5;
+}
+
+.tic-player-name {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  color: var(--text-primary);
+  font-size: 11px;
+  font-weight: 650;
+}
+
+.tic-player-name small {
+  color: var(--text-muted);
+  font-size: 8px;
+  letter-spacing: 0.6px;
+}
+
+.tic-player-connection {
+  color: var(--text-muted);
+  font-size: 9px;
+}
+
+.tic-tac-toe-board {
+  display: grid;
+  width: min(100%, 348px);
+  aspect-ratio: 1;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 9px;
+  justify-self: center;
+  padding: 9px;
+  border: 1px solid var(--border);
+  border-radius: 15px;
+  background: rgba(255, 255, 255, 0.025);
+}
+
+.tic-square {
+  display: grid;
+  min-width: 0;
+  place-items: center;
+  border: 1px solid rgba(160, 168, 205, 0.14);
+  border-radius: 11px;
+  background: linear-gradient(145deg, rgba(33, 37, 58, 0.98), rgba(24, 28, 44, 0.98));
+  color: var(--text-primary);
+  font: inherit;
+  font-size: clamp(38px, 7vw, 58px);
+  font-weight: 750;
+  cursor: pointer;
+  transition: transform 140ms ease, border-color 140ms ease, background 140ms ease;
+}
+
+.tic-square:not(:disabled):hover {
+  transform: translateY(-2px);
+  border-color: rgba(152, 125, 255, 0.65);
+  background: linear-gradient(145deg, rgba(47, 43, 74, 0.98), rgba(28, 34, 55, 0.98));
+}
+
+.tic-square:focus-visible,
+.tic-rematch-button:focus-visible {
+  outline: 2px solid #c5b9ff;
+  outline-offset: 3px;
+}
+
+.tic-square:disabled {
+  cursor: default;
+}
+
+.tic-square.winning {
+  border-color: rgba(53, 212, 154, 0.65);
+  background: rgba(53, 212, 154, 0.1);
+}
+
+.tic-rematch {
+  justify-content: space-between;
+  gap: 16px;
+  padding: 13px 14px;
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  background: rgba(255, 255, 255, 0.025);
+}
+
+.tic-rematch strong {
+  color: var(--text-primary);
+  font-size: 11px;
+}
+
+.tic-rematch p {
+  margin: 4px 0 0;
+  color: var(--text-muted);
+  font-size: 10px;
+}
+
+.tic-rematch-button {
+  display: inline-flex;
+  min-height: 38px;
+  flex: 0 0 auto;
+  align-items: center;
+  justify-content: center;
+  gap: 7px;
+  padding: 0 12px;
+  border: 1px solid transparent;
+  border-radius: 8px;
+  background: linear-gradient(110deg, #865bff, #5b6dff);
+  color: #fff;
+  font: inherit;
+  font-size: 10px;
+  font-weight: 700;
+  cursor: pointer;
+}
+
+.tic-rematch-button:disabled {
+  cursor: default;
+  opacity: 0.6;
+}
+
+.tic-game-note {
+  margin: 0;
+  color: #ffb6b6;
+  font-size: 11px;
+}
+
+@media (max-width: 520px) {
+  .tic-tac-toe {
+    padding: 14px;
+  }
+
+  .tic-rematch {
+    align-items: flex-start;
+    flex-direction: column;
+  }
+
+  .tic-rematch-button {
+    width: 100%;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .tic-square {
+    transition-duration: 0.01ms;
+  }
+}

@@ -1,0 +1,863 @@
+import { useEffect, useRef, useState } from "react";
+import {
+  Check, Coins, Copy, Crown, DoorOpen, Gamepad2, History, LogOut, Play, Plus,
+  Settings, Trophy, UserRound, Users, Wifi, Zap
+} from "lucide-react";
+import { multiplayerSocket, requestRoomEvent } from "./multiplayer/socket.js";
+import TicTacToe from "./TicTacToe.jsx";
+import ConnectFour from "./ConnectFour.jsx";
+import LoadingIndicator from "./LoadingIndicator.jsx";
+import AccountPanel from "./AccountPanel.jsx";
+import Leaderboard from "./Leaderboard.jsx";
+import PlayerProfile from "./PlayerProfile.jsx";
+import SocialHub from "./SocialHub.jsx";
+import "./App.css";
+
+const SESSION_STORAGE_KEY = "offazgame.room-session";
+const PLAYER_NAME_KEY = "offazgame.player-name";
+const ACCOUNT_TOKEN_KEY = "offazgame.account-token";
+
+const games = [
+  { id: "tic-tac-toe", name: "Tic Tac Toe", players: "2 Players", icon: "❌", color: "#7557ff" },
+  { id: "ludo", name: "Ludo", players: "2–4 Players", icon: "🎲", color: "#ff7043" },
+  { id: "snake-and-ladders", name: "Snake & Ladders", players: "2–4 Players", icon: "🐍", color: "#24b47e" },
+  { id: "connect-4", name: "Connect 4", players: "2 Players", icon: "🔴", color: "#e9a23b" },
+  { id: "8-ball-pool", name: "8 Ball Pool", players: "2 Players", icon: "🎱", color: "#358caa" },
+  { id: "rock-paper-scissors", name: "Rock Paper Scissors", players: "2 Players", icon: "✊", color: "#ec65a5" },
+  { id: "chess", name: "Chess", players: "2 Players", icon: "♟️", color: "#5688e8" },
+  { id: "checkers", name: "Checkers", players: "2 Players", icon: "🔴", color: "#d65c5c" },
+  { id: "battleship", name: "Battleship", players: "2 Players", icon: "🚢", color: "#358caa" },
+  { id: "car-racing", name: "Car Racing", players: "2–4 Players", icon: "🏎️", color: "#df873b" },
+];
+
+const navigation = [
+  { id: "games", label: "Games", icon: Gamepad2 },
+  { id: "multiplayer", label: "Multiplayer", icon: Users },
+  { id: "leaderboard", label: "Leaderboard", icon: Trophy },
+  { id: "friends", label: "Friends", icon: Users },
+  { id: "history", label: "Match History", icon: History },
+  { id: "account", label: "Account", icon: UserRound },
+  { id: "settings", label: "Settings", icon: Settings },
+];
+
+function readSavedSession() {
+  try {
+    const saved = sessionStorage.getItem(SESSION_STORAGE_KEY);
+    return saved ? JSON.parse(saved) : null;
+  } catch (error) {
+    console.error("Could not read the saved multiplayer session.", error);
+    clearSavedSession();
+    return null;
+  }
+}
+
+function readSavedPlayerName() {
+  try {
+    return sessionStorage.getItem(PLAYER_NAME_KEY) || "";
+  } catch {
+    return "";
+  }
+}
+
+function clearSavedSession() {
+  try {
+    sessionStorage.removeItem(SESSION_STORAGE_KEY);
+  } catch {
+    // The live room still works when browser storage is unavailable.
+  }
+}
+
+function App() {
+  const [activeSection, setActiveSection] = useState("games");
+  const [selectedGame, setSelectedGame] = useState(null);
+  const [roomDialog, setRoomDialog] = useState(null);
+  const [room, setRoom] = useState(null);
+  const [connectFourView, setConnectFourView] = useState("game");
+  const [session, setSession] = useState(readSavedSession);
+  const [account, setAccount] = useState(null);
+  const [accountLoading, setAccountLoading] = useState(true);
+  const [profilePlayerId, setProfilePlayerId] = useState(null);
+  const [friendRequestCount, setFriendRequestCount] = useState(0);
+  const [friendNotice, setFriendNotice] = useState("");
+  const [gameInvitations, setGameInvitations] = useState([]);
+  const [invitationBusy, setInvitationBusy] = useState(false);
+  const [invitationError, setInvitationError] = useState("");
+  const [playerName, setPlayerName] = useState(readSavedPlayerName);
+  const [selectedGameId, setSelectedGameId] = useState(games[0].id);
+  const [joinCode, setJoinCode] = useState("");
+  const [connectionStatus, setConnectionStatus] = useState("connecting");
+  const [roomError, setRoomError] = useState("");
+  const [isSubmitting, setIsSubmitting] = useState(false);
+  const [copiedCode, setCopiedCode] = useState(false);
+  const socketRef = useRef(multiplayerSocket);
+  const sessionRef = useRef(session);
+  const isLeavingRoomRef = useRef(false);
+
+  useEffect(() => {
+    sessionRef.current = session;
+  }, [session]);
+
+  useEffect(() => {
+    const socket = socketRef.current;
+
+    const onConnect = async () => {
+      setConnectionStatus("connected");
+      try {
+        const authResponse = await requestRoomEvent("auth:me", {});
+        setAccount(authResponse.player);
+        if (authResponse.player) {
+          setPlayerName(authResponse.player.username);
+          const [friendsResponse, invitationsResponse] = await Promise.all([
+            requestRoomEvent("friends:get", {}),
+            requestRoomEvent("friends:invitations", {}),
+          ]);
+          setFriendRequestCount(friendsResponse.incoming.length);
+          setGameInvitations(invitationsResponse.invitations);
+        } else {
+          setFriendRequestCount(0);
+          setGameInvitations([]);
+        }
+      } catch (error) {
+        console.error("Could not restore the account session.", error);
+        try { sessionStorage.removeItem(ACCOUNT_TOKEN_KEY); } catch { /* Storage may be unavailable. */ }
+        setAccount(null);
+      } finally {
+        setAccountLoading(false);
+      }
+      const savedSession = readSavedSession();
+      if (!savedSession) return;
+
+      try {
+        const response = await requestRoomEvent("room:resume", savedSession);
+        setSession(response.session);
+        sessionRef.current = response.session;
+        setRoom(response.room);
+        setRoomError("");
+      } catch (error) {
+        clearSavedSession();
+        setSession(null);
+        sessionRef.current = null;
+        setRoom(null);
+        setRoomError(error.message);
+      }
+    };
+
+    const onDisconnect = () => {
+      setConnectionStatus("reconnecting");
+    };
+
+    const onConnectError = (error) => {
+      console.error("Multiplayer server connection failed.", error);
+      setConnectionStatus("offline");
+      setAccountLoading(false);
+    };
+
+    const onRoomUpdated = (updatedRoom) => {
+      if (updatedRoom.code === sessionRef.current?.roomCode) setRoom(updatedRoom);
+    };
+
+    const onRoomClosed = ({ roomCode }) => {
+      if (roomCode !== sessionRef.current?.roomCode) return;
+      clearSavedSession();
+      sessionRef.current = null;
+      setSession(null);
+      setRoom(null);
+      if (!isLeavingRoomRef.current) {
+        setRoomError("This room has closed because all players left.");
+      }
+    };
+
+    const onWalletUpdated = (wallet) => {
+      if (!wallet || !Number.isInteger(wallet.balance)) return;
+      setAccount((current) => current ? { ...current, coins: wallet.balance } : current);
+    };
+
+    const onFriendRequest = (request) => {
+      setFriendRequestCount((count) => count + 1);
+      setFriendNotice(`${request.player.username} sent you a friend request.`);
+    };
+
+    const onFriendAccepted = (request) => {
+      setFriendNotice(`${request.username} accepted your friend request.`);
+    };
+
+    const onSocialUpdated = async () => {
+      try {
+        const response = await requestRoomEvent("friends:get", {});
+        setFriendRequestCount(response.incoming.length);
+      } catch {
+        // The player may have signed out while the update was in flight.
+      }
+    };
+
+    const onGameInvitation = (invitation) => {
+      setGameInvitations((current) => current.some(({ invitationId }) => invitationId === invitation.invitationId)
+        ? current
+        : [...current, invitation]);
+      setInvitationError("");
+    };
+
+    const onInvitationClosed = ({ invitationId }) => {
+      setGameInvitations((current) => current.filter((invitation) => invitation.invitationId !== invitationId));
+    };
+
+    const onInvitationStatus = ({ status, username }) => {
+      if (status === "accepted") setFriendNotice(`${username} joined your room.`);
+      if (status === "declined") setFriendNotice(`${username} declined your game invitation.`);
+    };
+
+    socket.on("connect", onConnect);
+    socket.on("disconnect", onDisconnect);
+    socket.on("connect_error", onConnectError);
+    socket.on("room:updated", onRoomUpdated);
+    socket.on("room:closed", onRoomClosed);
+    socket.on("game:started", onRoomUpdated);
+    socket.on("wallet:updated", onWalletUpdated);
+    socket.on("friend:request:new", onFriendRequest);
+    socket.on("friend:request:accepted", onFriendAccepted);
+    socket.on("social:updated", onSocialUpdated);
+    socket.on("game:invitation", onGameInvitation);
+    socket.on("game:invitation:closed", onInvitationClosed);
+    socket.on("game:invitation:status", onInvitationStatus);
+    socket.connect();
+
+    return () => {
+      socket.off("connect", onConnect);
+      socket.off("disconnect", onDisconnect);
+      socket.off("connect_error", onConnectError);
+      socket.off("room:updated", onRoomUpdated);
+      socket.off("room:closed", onRoomClosed);
+      socket.off("game:started", onRoomUpdated);
+      socket.off("wallet:updated", onWalletUpdated);
+      socket.off("friend:request:new", onFriendRequest);
+      socket.off("friend:request:accepted", onFriendAccepted);
+      socket.off("social:updated", onSocialUpdated);
+      socket.off("game:invitation", onGameInvitation);
+      socket.off("game:invitation:closed", onInvitationClosed);
+      socket.off("game:invitation:status", onInvitationStatus);
+      socket.disconnect();
+    };
+  }, []);
+
+  const rememberSession = (nextSession, nextRoom) => {
+    try {
+      sessionStorage.setItem(SESSION_STORAGE_KEY, JSON.stringify(nextSession));
+      sessionStorage.setItem(PLAYER_NAME_KEY, nextSession.playerName);
+    } catch (error) {
+      console.error("Could not save the multiplayer session for reconnection.", error);
+      setRoomError("The room is active, but this browser could not save its reconnect session.");
+    }
+    sessionRef.current = nextSession;
+    setSession(nextSession);
+    setRoom(nextRoom);
+    setConnectFourView("game");
+  };
+
+  const rememberAccount = (token, player) => {
+    try {
+      sessionStorage.setItem(ACCOUNT_TOKEN_KEY, token);
+    } catch (error) {
+      console.error("Could not save the account session.", error);
+      setRoomError("You are signed in, but this browser could not save the session.");
+    }
+    setAccount(player);
+    setPlayerName(player.username);
+    setActiveSection("leaderboard");
+    void Promise.all([
+      requestRoomEvent("friends:get", {}),
+      requestRoomEvent("friends:invitations", {}),
+    ]).then(([friendsResponse, invitationsResponse]) => {
+      setFriendRequestCount(friendsResponse.incoming.length);
+      setGameInvitations(invitationsResponse.invitations);
+    }).catch(() => {});
+  };
+
+  const signOut = async () => {
+    try {
+      await requestRoomEvent("auth:logout", {});
+    } catch (error) {
+      setRoomError(error.message);
+    }
+    try { sessionStorage.removeItem(ACCOUNT_TOKEN_KEY); } catch { /* Storage may be unavailable. */ }
+    setAccount(null);
+    setFriendRequestCount(0);
+    setGameInvitations([]);
+    setActiveSection("account");
+  };
+
+  const goToAccount = () => {
+    setProfilePlayerId(null);
+    setActiveSection("account");
+  };
+
+  const openRoomDialog = (mode) => {
+    setRoomError("");
+    setRoomDialog(mode);
+  };
+
+  const selectGameToPlay = (game) => {
+    if (game.id === "tic-tac-toe" || game.id === "connect-4") {
+      setSelectedGameId(game.id);
+      openRoomDialog("create");
+      return;
+    }
+    setSelectedGame(game);
+  };
+
+  const submitRoomForm = async (event) => {
+    event.preventDefault();
+    setRoomError("");
+    setIsSubmitting(true);
+
+    try {
+      const eventName = roomDialog === "create" ? "room:create" : "room:join";
+      const payload = roomDialog === "create"
+        ? { playerName, gameId: selectedGameId }
+        : { playerName, roomCode: joinCode };
+      const response = await requestRoomEvent(eventName, payload);
+      rememberSession(response.session, response.room);
+      setRoomDialog(null);
+      setActiveSection("multiplayer");
+    } catch (error) {
+      setRoomError(error.message);
+    } finally {
+      setIsSubmitting(false);
+    }
+  };
+
+  const leaveRoom = async () => {
+    setRoomError("");
+    const currentSession = sessionRef.current;
+    isLeavingRoomRef.current = true;
+    sessionRef.current = null;
+    try {
+      await requestRoomEvent("room:leave", {});
+      clearSavedSession();
+      sessionRef.current = null;
+      setSession(null);
+      setRoom(null);
+    } catch (error) {
+      sessionRef.current = currentSession;
+      setRoomError(error.message);
+    } finally {
+      isLeavingRoomRef.current = false;
+    }
+  };
+
+  const inviteFriendToPlay = async (playerId, gameId) => {
+    if (!account) throw new Error("Sign in to invite friends to a game.");
+    let inviteRoom = room;
+    if (inviteRoom && inviteRoom.status !== "waiting") {
+      throw new Error("Finish or leave your current game before inviting a friend.");
+    }
+    if (!inviteRoom) {
+      const response = await requestRoomEvent("room:create", { playerName: account.username, gameId });
+      rememberSession(response.session, response.room);
+      inviteRoom = response.room;
+      setActiveSection("multiplayer");
+    }
+    await requestRoomEvent("friends:invite", { playerId, roomCode: inviteRoom.code });
+    setFriendNotice("Game invitation sent.");
+  };
+
+  const acceptGameInvitation = async (invitation) => {
+    setInvitationBusy(true);
+    setInvitationError("");
+    try {
+      const response = await requestRoomEvent("friends:invitation:accept", { invitationId: invitation.invitationId });
+      rememberSession(response.session, response.room);
+      setGameInvitations((current) => current.filter(({ invitationId }) => invitationId !== invitation.invitationId));
+      setActiveSection("multiplayer");
+    } catch (error) {
+      setInvitationError(error.message);
+    } finally {
+      setInvitationBusy(false);
+    }
+  };
+
+  const declineGameInvitation = async (invitation) => {
+    setInvitationBusy(true);
+    setInvitationError("");
+    try {
+      await requestRoomEvent("friends:invitation:decline", { invitationId: invitation.invitationId });
+      setGameInvitations((current) => current.filter(({ invitationId }) => invitationId !== invitation.invitationId));
+    } catch (error) {
+      setInvitationError(error.message);
+    } finally {
+      setInvitationBusy(false);
+    }
+  };
+
+  const startGame = async () => {
+    if (!room) return;
+    setRoomError("");
+    try {
+      const response = await requestRoomEvent("room:start", { roomCode: room.code });
+      setRoom(response.room);
+    } catch (error) {
+      setRoomError(error.message);
+    }
+  };
+
+  const playTicTacToeMove = async (index) => {
+    if (!room) return;
+    setRoomError("");
+    try {
+      const response = await requestRoomEvent("game:move", { roomCode: room.code, index });
+      setRoom(response.room);
+    } catch (error) {
+      setRoomError(error.message);
+    }
+  };
+
+  const dropConnectFourDisc = async (column) => {
+    if (!room) return;
+    setRoomError("");
+    try {
+      const response = await requestRoomEvent("game:move", { roomCode: room.code, column });
+      setRoom(response.room);
+    } catch (error) {
+      setRoomError(error.message);
+    }
+  };
+
+  const requestTicTacToeRematch = async () => {
+    if (!room) return;
+    setRoomError("");
+    try {
+      const response = await requestRoomEvent("game:rematch", { roomCode: room.code });
+      setRoom(response.room);
+    } catch (error) {
+      setRoomError(error.message);
+    }
+  };
+
+  const requestConnectFourRematch = async () => {
+    if (!room) return;
+    setRoomError("");
+    try {
+      const response = await requestRoomEvent("game:rematch", { roomCode: room.code });
+      setRoom(response.room);
+    } catch (error) {
+      setRoomError(error.message);
+    }
+  };
+
+  const copyRoomCode = async () => {
+    if (!room) return;
+    setRoomError("");
+    try {
+      await navigator.clipboard.writeText(room.code);
+      setCopiedCode(true);
+      window.setTimeout(() => setCopiedCode(false), 1800);
+    } catch (error) {
+      console.error("Could not copy the room code.", error);
+      setRoomError("Could not access the clipboard. Select and copy the room code instead.");
+    }
+  };
+
+  const connectedPlayers = room?.players.filter((player) => player.status === "connected").length ?? 0;
+  const isHost = Boolean(room && session && room.hostPlayerId === session.playerId);
+  const canStart = Boolean(
+    room
+    && isHost
+    && room.status === "waiting"
+    && connectedPlayers >= room.minPlayers,
+  );
+
+  return (
+    <div className="app">
+      <aside className="sidebar">
+        <h2><Gamepad2 /> offAZgame</h2>
+
+        <nav>
+          <p className="nav-title">MENU</p>
+          {navigation.map(({ id, label, icon: Icon }) => (
+            <button
+              className={activeSection === id ? "active" : ""}
+              type="button"
+              key={id}
+              onClick={() => setActiveSection(id)}
+              aria-current={activeSection === id ? "page" : undefined}
+            >
+              <Icon /> <span>{label}</span>{id === "friends" && friendRequestCount > 0 && <b className="nav-count">{friendRequestCount > 99 ? "99+" : friendRequestCount}</b>}
+            </button>
+          ))}
+        </nav>
+
+        <div className="connection">
+          <Wifi color={connectionStatus === "connected" ? "#35d49a" : "#f1ad61"} />
+          <span>Multiplayer Server</span>
+          <small className={`connection-${connectionStatus}`} aria-live="polite">
+            {connectionStatus === "connected" && "Connected"}
+            {connectionStatus === "connecting" && "Connecting…"}
+            {connectionStatus === "reconnecting" && "Reconnecting…"}
+            {connectionStatus === "offline" && "Offline"}
+          </small>
+        </div>
+      </aside>
+
+      <main className="main">
+        <header>
+          <div>
+            <p className="welcome">YOUR LOCAL MULTIPLAYER HUB</p>
+            <h1>Let's Play Together<span>.</span></h1>
+            <p className="subtitle">Ten games. One platform. Endless fun.</p>
+          </div>
+          <div className="header-actions">
+            {account && (
+              <button className="coin-wallet-chip" type="button" onClick={() => setActiveSection("account")} aria-label={`${account.coins ?? 0} coins in wallet`}>
+                <Coins size={17} /> <strong>{(account.coins ?? 0).toLocaleString()}</strong> <span>coins</span>
+              </button>
+            )}
+            <button
+              className="join-room-button"
+              type="button"
+              onClick={() => openRoomDialog("join")}
+            >
+              <DoorOpen size={17} /> Join Room
+            </button>
+            <button
+              className="create"
+              type="button"
+              onClick={() => openRoomDialog("create")}
+            >
+              <Plus size={18} /> Create Room
+            </button>
+          </div>
+        </header>
+
+        {activeSection === "games" ? (
+          <>
+            <section className="hero">
+              <div>
+                <span className="hero-tag"><Zap size={14} /> LOCAL MULTIPLAYER</span>
+                <h2>Game together.<br />Stay connected.</h2>
+                <p>Enjoy your favourite games with friends on the same Wi-Fi network.</p>
+              </div>
+              <div className="hero-icon">🎮</div>
+            </section>
+
+            <div className="section-heading">
+              <div>
+                <h2>Explore Games</h2>
+                <p>Choose your next challenge.</p>
+              </div>
+              <span>10 GAMES</span>
+            </div>
+
+            <section className="games-grid">
+              {games.map((game) => (
+                <article className="game-card" key={game.id}>
+                  <div className="game-icon" style={{ background: game.color }}>
+                    {game.icon}
+                  </div>
+                  <h3>{game.name}</h3>
+                  <p>{game.players}</p>
+                  <button type="button" onClick={() => selectGameToPlay(game)}>
+                    <Play size={15} /> Play
+                  </button>
+                </article>
+              ))}
+            </section>
+          </>
+        ) : (
+          <section className="section-page">
+            <div className="section-heading">
+              <div>
+                <h2>{navigation.find(({ id }) => id === activeSection)?.label}</h2>
+                <p>
+                  {activeSection === "multiplayer" && "Create a room or join friends using a room code."}
+                  {activeSection === "leaderboard" && "Rankings from completed matches played by signed-in players."}
+                  {activeSection === "friends" && "Connect with players and compare your results."}
+                  {activeSection === "history" && "Review your saved match results."}
+                  {activeSection === "account" && "Manage your OFFAZGAME player account."}
+                  {activeSection === "settings" && "Application preferences and connection details."}
+                </p>
+              </div>
+            </div>
+
+            {activeSection === "multiplayer" && (
+              <div className="section-panel multiplayer-panel">
+                {room ? (
+                  <>
+                    <div className="lobby-header">
+                      <div>
+                        <span className="lobby-eyebrow">MULTIPLAYER LOBBY</span>
+                        <h3>{room.gameName}</h3>
+                        <p>{room.players.length} / {room.maxPlayers} players</p>
+                      </div>
+                      <div className="room-code-box">
+                        <span>ROOM CODE</span>
+                        <div>
+                          <strong>{room.code}</strong>
+                          <button
+                            className="copy-code"
+                            type="button"
+                            onClick={copyRoomCode}
+                            aria-label={copiedCode ? "Room code copied" : "Copy room code"}
+                            title={copiedCode ? "Room code copied" : "Copy room code"}
+                          >
+                            {copiedCode ? <Check size={16} /> : <Copy size={16} />}
+                          </button>
+                        </div>
+                      </div>
+                    </div>
+
+                    <div className="players-heading">
+                      <h4><Users size={16} /> Players</h4>
+                      <span>{connectedPlayers} connected</span>
+                    </div>
+                    <ul className="player-list">
+                      {room.players.map((player) => (
+                        <li className="player-row" key={player.id}>
+                          <span className={`player-presence ${player.status}`} />
+                          <span className="player-name">
+                            {player.name}
+                            {player.id === session?.playerId && <small>YOU</small>}
+                          </span>
+                          {player.isHost && (
+                            <span className="host-label"><Crown size={13} /> Host</span>
+                          )}
+                          <span className={`player-status ${player.status}`}>
+                            {player.status === "connected" ? "Connected" : "Reconnecting"}
+                          </span>
+                        </li>
+                      ))}
+                    </ul>
+
+                    {room.status === "started" && room.gameId === "tic-tac-toe" && room.game && (
+                      <TicTacToe
+                        room={room}
+                        playerId={session?.playerId}
+                        connected={connectionStatus === "connected"}
+                        onMove={playTicTacToeMove}
+                        onRematch={requestTicTacToeRematch}
+                      />
+                    )}
+                    {room.status === "started" && room.gameId === "connect-4" && room.game && (
+                      connectFourView === "game" ? (
+                        <ConnectFour
+                          room={room}
+                          playerId={session?.playerId}
+                          connected={connectionStatus === "connected"}
+                          onDrop={dropConnectFourDisc}
+                          onRematch={requestConnectFourRematch}
+                          onReturnToLobby={() => setConnectFourView("lobby")}
+                        />
+                      ) : (
+                        <div className="connect-four-lobby-return">
+                          <div>
+                            <strong>Connect 4 match in progress</strong>
+                            <span>Room {room.code} · {room.players.length} players</span>
+                          </div>
+                          <button type="button" className="create" onClick={() => setConnectFourView("game")}>
+                            <Play size={15} /> Return to match
+                          </button>
+                        </div>
+                      )
+                    )}
+                    {room.status === "started" && !room.game && (
+                      <p className="game-started-message" role="status">
+                        <Check size={17} /> Lobby started. This game is not playable yet.
+                      </p>
+                    )}
+                    {roomError && <p className="form-error" role="alert">{roomError}</p>}
+
+                    <div className="lobby-actions">
+                      {isHost && room.status === "waiting" && (
+                        <button
+                          className="create"
+                          type="button"
+                          onClick={startGame}
+                          disabled={!canStart}
+                        >
+                          <Play size={15} />
+                          Start Game
+                        </button>
+                      )}
+                      {isHost && room.status === "waiting" && connectedPlayers < room.minPlayers && (
+                        <span className="lobby-hint">
+                          Waiting for {room.minPlayers - connectedPlayers} more player
+                          {room.minPlayers - connectedPlayers === 1 ? "" : "s"} to start.
+                        </span>
+                      )}
+                      <button className="leave-room-button" type="button" onClick={leaveRoom}>
+                        <LogOut size={15} /> Leave Room
+                      </button>
+                    </div>
+                  </>
+                ) : (
+                  <div className="empty-lobby">
+                    <Users size={30} />
+                    <h3>No active room</h3>
+                    <p>Create a room or join one with a room code to open a live lobby.</p>
+                    {roomError && <p className="form-error" role="alert">{roomError}</p>}
+                    <div className="empty-lobby-actions">
+                      <button className="join-room-button" type="button" onClick={() => openRoomDialog("join")}>
+                        <DoorOpen size={16} /> Join Room
+                      </button>
+                      <button className="create" type="button" onClick={() => openRoomDialog("create")}>
+                        <Plus size={17} /> Create Room
+                      </button>
+                    </div>
+                  </div>
+                )}
+              </div>
+            )}
+
+            {activeSection === "leaderboard" && (
+              <Leaderboard account={account} onNeedAccount={goToAccount} onOpenProfile={setProfilePlayerId} />
+            )}
+            {activeSection === "friends" && (
+              <SocialHub view="friends" account={account} onNeedAccount={goToAccount} onOpenProfile={setProfilePlayerId} onInviteFriend={inviteFriendToPlay} />
+            )}
+            {activeSection === "history" && (
+              <SocialHub view="history" account={account} onNeedAccount={goToAccount} onOpenProfile={setProfilePlayerId} />
+            )}
+            {activeSection === "account" && (
+              <AccountPanel account={account} onAuthenticated={rememberAccount} onLogout={signOut} busy={accountLoading} />
+            )}
+            {activeSection === "settings" && (
+              <div className="section-panel">
+                <h3>Connection</h3>
+                <p>Multiplayer server · {connectionStatus}</p>
+              </div>
+            )}
+          </section>
+        )}
+
+        {selectedGame && (
+          <div className="modal" role="dialog" aria-modal="true" aria-labelledby="game-dialog-title">
+            <div className="modal-content">
+              <h2 id="game-dialog-title">{selectedGame.name}</h2>
+              <p>{selectedGame.players} · This game's playable implementation is not included in this phase.</p>
+              <button type="button" onClick={() => setSelectedGame(null)}>Close</button>
+            </div>
+          </div>
+        )}
+
+        {profilePlayerId && (
+          <PlayerProfile
+            playerId={profilePlayerId}
+            account={account}
+            onClose={() => setProfilePlayerId(null)}
+            onNeedAccount={goToAccount}
+          />
+        )}
+
+        {gameInvitations[0] && (
+          <div className="modal" role="presentation">
+            <section className="modal-content invitation-modal" role="dialog" aria-modal="true" aria-labelledby="game-invitation-title">
+              <span className="eyebrow">GAME INVITATION</span>
+              <h2 id="game-invitation-title">{gameInvitations[0].fromUsername} invited you</h2>
+              <p>Join their {gameInvitations[0].gameName} room <strong>{gameInvitations[0].roomCode}</strong>.</p>
+              <p className="invitation-expiry">Invitations expire after five minutes.</p>
+              {invitationError && <p className="form-error" role="alert">{invitationError}</p>}
+              <div className="room-actions">
+                <button type="button" className="secondary-button" disabled={invitationBusy} onClick={() => declineGameInvitation(gameInvitations[0])}>Decline</button>
+                <button type="button" className="create" disabled={invitationBusy || connectionStatus !== "connected"} onClick={() => acceptGameInvitation(gameInvitations[0])}>
+                  <Play size={15} /> {invitationBusy ? "Joining…" : "Accept & join"}
+                </button>
+              </div>
+            </section>
+          </div>
+        )}
+
+        {friendNotice && (
+          <div className="friend-notice" role="status">
+            <span>{friendNotice}</span>
+            <button type="button" aria-label="Dismiss notification" onClick={() => setFriendNotice("")}>×</button>
+          </div>
+        )}
+
+        {roomDialog && (
+          <div className="modal" role="dialog" aria-modal="true" aria-labelledby="room-dialog-title">
+            <div className="modal-content room-dialog">
+              <h2 id="room-dialog-title">
+                {roomDialog === "create" ? "Create a room" : "Join a room"}
+              </h2>
+              <p>
+                {roomDialog === "create"
+                  ? "Choose a game and invite players with your room code."
+                  : "Enter your name and the room code from the host."}
+              </p>
+              <form className="room-form" onSubmit={submitRoomForm}>
+                {!account && (
+                  <>
+                    <label htmlFor="player-name">Player name</label>
+                    <input
+                      id="player-name"
+                      value={playerName}
+                      onChange={(event) => setPlayerName(event.target.value)}
+                      placeholder="Your name"
+                      maxLength={24}
+                      autoComplete="nickname"
+                      required
+                    />
+                  </>
+                )}
+                {account && <p className="account-room-note">Playing as <strong>{account.username}</strong>. Sign in on both seats to record a ranked match.</p>}
+                {roomDialog === "create" ? (
+                  <>
+                    <label htmlFor="room-game">Game</label>
+                    <select
+                      id="room-game"
+                      value={selectedGameId}
+                      onChange={(event) => setSelectedGameId(event.target.value)}
+                    >
+                      {games.map((game) => (
+                        <option key={game.id} value={game.id}>{game.name}</option>
+                      ))}
+                    </select>
+                  </>
+                ) : (
+                  <>
+                    <label htmlFor="room-code">Room code</label>
+                    <input
+                      id="room-code"
+                      value={joinCode}
+                      onChange={(event) => setJoinCode(event.target.value.toUpperCase())}
+                      placeholder="ABC123"
+                      maxLength={10}
+                      autoComplete="off"
+                      required
+                    />
+                  </>
+                )}
+
+                {roomError && <p className="form-error" role="alert">{roomError}</p>}
+                {(isSubmitting || connectionStatus !== "connected") && (
+                  <div className="room-loading-indicator">
+                    <LoadingIndicator
+                      label={isSubmitting
+                        ? roomDialog === "create" ? "Creating room" : "Joining room"
+                        : "Connecting"}
+                    />
+                  </div>
+                )}
+                <div className="room-actions">
+                  <button
+                    className="secondary-button"
+                    type="button"
+                    onClick={() => setRoomDialog(null)}
+                  >
+                    Cancel
+                  </button>
+                  <button type="submit" disabled={isSubmitting || connectionStatus !== "connected"}>
+                    {roomDialog === "create" ? <Plus size={16} /> : <DoorOpen size={16} />}
+                    {isSubmitting
+                      ? "Working…"
+                      : roomDialog === "create" ? "Create Room" : "Join Room"}
+                  </button>
+                </div>
+              </form>
+            </div>
+          </div>
+        )}
+      </main>
+    </div>
+  );
+}
+
+export default App;

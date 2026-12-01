@@ -1,0 +1,682 @@
+import { EventEmitter } from "node:events";
+import {
+  createHash,
+  randomBytes,
+  randomInt,
+  randomUUID,
+  timingSafeEqual,
+} from "node:crypto";
+import { gameCatalog } from "./gameCatalog.js";
+import {
+  addConnectFourRematchVote,
+  applyConnectFourMove,
+  createConnectFourState,
+} from "./connectFour.js";
+import {
+  addTicTacToeRematchVote,
+  applyTicTacToeMove,
+  createTicTacToeState,
+} from "./ticTacToe.js";
+import {
+  addLudoRematchVote,
+  createLudoState,
+  moveLudoToken,
+  rollLudoDie,
+  surrenderLudoGame,
+} from "./ludo.js";
+
+const ROOM_CODE_ALPHABET = "23456789ABCDEFGHJKLMNPQRSTUVWXYZ";
+const ROOM_CODE_ATTEMPTS = 32;
+
+export class RoomError extends Error {
+  constructor(code, message, options = {}) {
+    super(message, options);
+    this.name = "RoomError";
+    this.code = code;
+  }
+}
+
+function hashToken(token) {
+  return createHash("sha256").update(token).digest();
+}
+
+function generateRoomCode(length) {
+  return Array.from({ length }, () => (
+    ROOM_CODE_ALPHABET[randomInt(ROOM_CODE_ALPHABET.length)]
+  )).join("");
+}
+
+function normalizePlayerName(value) {
+  if (typeof value !== "string") {
+    throw new RoomError("INVALID_NAME", "Enter a player name.");
+  }
+
+  const name = value.trim();
+  if (!name || name.length > 24 || /[\u0000-\u001f\u007f]/.test(name)) {
+    throw new RoomError("INVALID_NAME", "Player names must be 1–24 characters.");
+  }
+  return name;
+}
+
+function normalizeRoomCode(value, length) {
+  if (typeof value !== "string") {
+    throw new RoomError("INVALID_CODE", "Enter a valid room code.");
+  }
+
+  const code = value.replace(/[\s-]/g, "").toUpperCase();
+  if (code.length !== length || !/^[A-Z0-9]+$/.test(code)) {
+    throw new RoomError("INVALID_CODE", "Enter a valid room code.");
+  }
+  return code;
+}
+
+function tokensMatch(storedHash, token) {
+  if (typeof token !== "string" || token.length < 32) return false;
+  return timingSafeEqual(storedHash, hashToken(token));
+}
+
+export class RoomManager extends EventEmitter {
+  constructor({
+    codeLength = 6,
+    reconnectGraceMs = 60_000,
+    codeGenerator = generateRoomCode,
+    scheduleTimeout = setTimeout,
+    cancelTimeout = clearTimeout,
+    now = Date.now,
+    onMatchCompleted = () => {},
+    rollDie = () => randomInt(1, 7),
+  } = {}) {
+    super();
+    this.codeLength = codeLength;
+    this.reconnectGraceMs = reconnectGraceMs;
+    this.codeGenerator = codeGenerator;
+    this.scheduleTimeout = scheduleTimeout;
+    this.cancelTimeout = cancelTimeout;
+    this.now = now;
+    this.onMatchCompleted = onMatchCompleted;
+    this.rollDie = rollDie;
+    this.rooms = new Map();
+    this.socketMembership = new Map();
+  }
+
+  createRoom(socketId, { playerName, gameId, accountId = null, avatarUrl = null } = {}) {
+    this.assertSocketIsAvailable(socketId);
+    const name = normalizePlayerName(playerName);
+    const game = typeof gameId === "string" && Object.hasOwn(gameCatalog, gameId)
+      ? gameCatalog[gameId]
+      : null;
+    if (!game) {
+      throw new RoomError("INVALID_GAME", "Select a supported game.");
+    }
+
+    let code;
+    for (let attempt = 0; attempt < ROOM_CODE_ATTEMPTS; attempt += 1) {
+      const candidate = this.codeGenerator(this.codeLength);
+      if (!this.rooms.has(candidate)) {
+        code = candidate;
+        break;
+      }
+    }
+    if (!code) {
+      throw new RoomError("ROOM_CODE_UNAVAILABLE", "Could not generate a room code. Try again.");
+    }
+
+    const { player, resumeToken } = this.createPlayer(name, socketId, accountId, avatarUrl);
+    const room = {
+      code,
+      gameId,
+      gameName: game.name,
+      minPlayers: game.minPlayers,
+      maxPlayers: game.maxPlayers,
+      hostPlayerId: player.id,
+      status: "waiting",
+      players: new Map([[player.id, player]]),
+      createdAt: this.now(),
+      startedAt: null,
+      game: null,
+    };
+
+    this.rooms.set(code, room);
+    this.socketMembership.set(socketId, { roomCode: code, playerId: player.id });
+    return this.makeSession(room, player, resumeToken);
+  }
+
+  joinRoom(socketId, { roomCode, playerName, accountId = null, avatarUrl = null } = {}) {
+    this.assertSocketIsAvailable(socketId);
+    const code = normalizeRoomCode(roomCode, this.codeLength);
+    const room = this.rooms.get(code);
+    if (!room) {
+      throw new RoomError("ROOM_NOT_FOUND", "Room not found or expired.");
+    }
+    if (room.status !== "waiting") {
+      throw new RoomError("GAME_ALREADY_STARTED", "This room has already started.");
+    }
+    if (room.players.size >= room.maxPlayers) {
+      throw new RoomError("ROOM_FULL", "This room is full.");
+    }
+
+    const name = normalizePlayerName(playerName);
+    const duplicateName = [...room.players.values()].some(
+      (player) => player.name.toLocaleLowerCase() === name.toLocaleLowerCase(),
+    );
+    if (duplicateName) {
+      throw new RoomError("NAME_IN_USE", "That player name is already in this room.");
+    }
+
+    if (accountId && [...room.players.values()].some((player) => player.accountId === accountId)) {
+      throw new RoomError("ACCOUNT_ALREADY_IN_ROOM", "This account is already in the room.");
+    }
+
+    const { player, resumeToken } = this.createPlayer(name, socketId, accountId, avatarUrl);
+    room.players.set(player.id, player);
+    this.socketMembership.set(socketId, { roomCode: code, playerId: player.id });
+    return this.makeSession(room, player, resumeToken);
+  }
+
+  resumeRoom(socketId, { roomCode, playerId, resumeToken } = {}) {
+    const code = normalizeRoomCode(roomCode, this.codeLength);
+    const currentMembership = this.socketMembership.get(socketId);
+    if (
+      currentMembership
+      && (currentMembership.roomCode !== code || currentMembership.playerId !== playerId)
+    ) {
+      throw new RoomError("ALREADY_IN_ROOM", "Leave your current room before joining another.");
+    }
+
+    const room = this.rooms.get(code);
+    const player = room?.players.get(playerId);
+    if (!room || !player || !tokensMatch(player.resumeTokenHash, resumeToken)) {
+      throw new RoomError("SESSION_EXPIRED", "This room session expired. Join the room again.");
+    }
+
+    if (player.reconnectTimer) {
+      this.cancelTimeout(player.reconnectTimer);
+      player.reconnectTimer = null;
+    }
+
+    const replacedSocketId = player.socketId;
+    if (replacedSocketId && replacedSocketId !== socketId) {
+      this.socketMembership.delete(replacedSocketId);
+    }
+
+    player.socketId = socketId;
+    player.connected = true;
+    player.disconnectedAt = null;
+    this.socketMembership.set(socketId, { roomCode: code, playerId: player.id });
+    if (!room.hostPlayerId) room.hostPlayerId = player.id;
+    this.startRematchIfReady(room);
+    this.notifyRoomUpdated(code);
+
+    return {
+      ...this.makeSession(room, player, resumeToken),
+      replacedSocketId: replacedSocketId === socketId ? null : replacedSocketId,
+    };
+  }
+
+  startRoom(socketId, roomCode) {
+    const code = normalizeRoomCode(roomCode, this.codeLength);
+    const room = this.rooms.get(code);
+    if (!room) throw new RoomError("ROOM_NOT_FOUND", "Room not found or expired.");
+
+    const membership = this.socketMembership.get(socketId);
+    if (!membership || membership.roomCode !== code) {
+      throw new RoomError("NOT_IN_ROOM", "Join this room before starting the game.");
+    }
+    if (membership.playerId !== room.hostPlayerId) {
+      throw new RoomError("NOT_HOST", "Only the host can start the game.");
+    }
+    if (room.status !== "waiting") {
+      throw new RoomError("GAME_ALREADY_STARTED", "This game has already started.");
+    }
+
+    const connectedPlayers = [...room.players.values()].filter((player) => player.connected);
+    if (connectedPlayers.length < room.minPlayers) {
+      throw new RoomError(
+        "NOT_ENOUGH_PLAYERS",
+        `At least ${room.minPlayers} connected players are required to start.`,
+      );
+    }
+
+    room.status = "started";
+    room.startedAt = this.now();
+    room.matchId = randomUUID();
+    room.matchRecorded = false;
+    if (room.gameId === "tic-tac-toe") {
+      const connectedPlayers = [...room.players.values()].filter((player) => player.connected);
+      room.game = createTicTacToeState(connectedPlayers);
+    } else if (room.gameId === "connect-4") {
+      const connectedPlayers = [...room.players.values()].filter((player) => player.connected);
+      room.game = createConnectFourState(connectedPlayers);
+    } else if (room.gameId === "ludo") {
+      room.game = createLudoState(connectedPlayers, { startedAt: room.startedAt });
+    }
+    const view = this.serializeRoom(room);
+    this.notifyRoomUpdated(code);
+    this.emit("gameStarted", { roomCode: code, room: view });
+    return view;
+  }
+
+  moveTicTacToe(socketId, { roomCode, index } = {}) {
+    const code = normalizeRoomCode(roomCode, this.codeLength);
+    const membership = this.socketMembership.get(socketId);
+    if (!membership || membership.roomCode !== code) {
+      throw new RoomError("NOT_IN_ROOM", "Join this room before making a move.");
+    }
+
+    const room = this.rooms.get(code);
+    if (!room) throw new RoomError("ROOM_NOT_FOUND", "Room not found or expired.");
+    if (room.gameId !== "tic-tac-toe" || !room.game) {
+      throw new RoomError("GAME_NOT_SUPPORTED", "Moves are not available for this game yet.");
+    }
+
+    const result = applyTicTacToeMove(room.game, membership.playerId, index);
+    if (!result.ok) throw new RoomError(result.code, result.message);
+
+    this.recordCompletedMatch(room, result.game);
+    room.game = result.game;
+    const view = this.serializeRoom(room);
+    this.notifyRoomUpdated(code);
+    return view;
+  }
+
+  moveConnectFour(socketId, { roomCode, column } = {}) {
+    const code = normalizeRoomCode(roomCode, this.codeLength);
+    const membership = this.socketMembership.get(socketId);
+    if (!membership || membership.roomCode !== code) {
+      throw new RoomError("NOT_IN_ROOM", "Join this room before making a move.");
+    }
+
+    const room = this.rooms.get(code);
+    if (!room) throw new RoomError("ROOM_NOT_FOUND", "Room not found or expired.");
+    if (room.gameId !== "connect-4" || !room.game) {
+      throw new RoomError("GAME_NOT_SUPPORTED", "Moves are not available for this game yet.");
+    }
+
+    const result = applyConnectFourMove(room.game, membership.playerId, column);
+    if (!result.ok) throw new RoomError(result.code, result.message);
+
+    this.recordCompletedMatch(room, result.game);
+    room.game = result.game;
+    const view = this.serializeRoom(room);
+    this.notifyRoomUpdated(code);
+    return view;
+  }
+
+  moveGame(socketId, payload = {}) {
+    const code = normalizeRoomCode(payload.roomCode, this.codeLength);
+    const membership = this.socketMembership.get(socketId);
+    if (!membership || membership.roomCode !== code) {
+      throw new RoomError("NOT_IN_ROOM", "Join this room before making a move.");
+    }
+
+    const room = this.rooms.get(code);
+    if (!room) throw new RoomError("ROOM_NOT_FOUND", "Room not found or expired.");
+    if (room.gameId === "tic-tac-toe") return this.moveTicTacToe(socketId, payload);
+    if (room.gameId === "connect-4") return this.moveConnectFour(socketId, payload);
+    if (room.gameId === "ludo") {
+      if (payload.action === "roll") return this.rollLudo(socketId, payload);
+      if (payload.action === "move") return this.moveLudo(socketId, payload);
+    }
+    throw new RoomError("GAME_NOT_SUPPORTED", "Moves are not available for this game yet.");
+  }
+
+  rollLudo(socketId, { roomCode } = {}) {
+    const { room, playerId } = this.getActiveLudoMembership(socketId, roomCode);
+    const result = rollLudoDie(room.game, playerId, this.rollDie());
+    if (!result.ok) throw new RoomError(result.code, result.message);
+    room.game = result.game;
+    const view = this.serializeRoom(room);
+    this.notifyRoomUpdated(room.code);
+    return view;
+  }
+
+  moveLudo(socketId, { roomCode, tokenIndex } = {}) {
+    const { room, playerId } = this.getActiveLudoMembership(socketId, roomCode);
+    const result = moveLudoToken(room.game, playerId, tokenIndex);
+    if (!result.ok) throw new RoomError(result.code, result.message);
+    this.recordCompletedMatch(room, result.game);
+    room.game = result.game;
+    const view = this.serializeRoom(room);
+    this.notifyRoomUpdated(room.code);
+    return view;
+  }
+
+  surrenderLudo(socketId, { roomCode } = {}) {
+    const { room, playerId } = this.getActiveLudoMembership(socketId, roomCode);
+    const result = surrenderLudoGame(room.game, playerId);
+    if (!result.ok) throw new RoomError(result.code, result.message);
+    room.game = result.game;
+    const view = this.serializeRoom(room);
+    this.notifyRoomUpdated(room.code);
+    return view;
+  }
+
+  getActiveLudoMembership(socketId, roomCode) {
+    const code = normalizeRoomCode(roomCode, this.codeLength);
+    const membership = this.socketMembership.get(socketId);
+    if (!membership || membership.roomCode !== code) {
+      throw new RoomError("NOT_IN_ROOM", "Join this room before playing Ludo.");
+    }
+    const room = this.rooms.get(code);
+    if (!room) throw new RoomError("ROOM_NOT_FOUND", "Room not found or expired.");
+    if (room.gameId !== "ludo" || !room.game || room.status !== "started") {
+      throw new RoomError("GAME_NOT_SUPPORTED", "Ludo moves are not available in this room.");
+    }
+    return { room, playerId: membership.playerId };
+  }
+
+  requestTicTacToeRematch(socketId, { roomCode } = {}) {
+    const code = normalizeRoomCode(roomCode, this.codeLength);
+    const membership = this.socketMembership.get(socketId);
+    if (!membership || membership.roomCode !== code) {
+      throw new RoomError("NOT_IN_ROOM", "Join this room before requesting a rematch.");
+    }
+
+    const room = this.rooms.get(code);
+    if (!room) throw new RoomError("ROOM_NOT_FOUND", "Room not found or expired.");
+    if (room.gameId !== "tic-tac-toe" || !room.game) {
+      throw new RoomError("GAME_NOT_SUPPORTED", "Rematches are not available for this game yet.");
+    }
+
+    const result = addTicTacToeRematchVote(room.game, membership.playerId);
+    if (!result.ok) throw new RoomError(result.code, result.message);
+
+    room.game = result.game;
+    this.startRematchIfReady(room);
+    const view = this.serializeRoom(room);
+    this.notifyRoomUpdated(code);
+    return view;
+  }
+
+  requestConnectFourRematch(socketId, { roomCode } = {}) {
+    const code = normalizeRoomCode(roomCode, this.codeLength);
+    const membership = this.socketMembership.get(socketId);
+    if (!membership || membership.roomCode !== code) {
+      throw new RoomError("NOT_IN_ROOM", "Join this room before requesting a rematch.");
+    }
+
+    const room = this.rooms.get(code);
+    if (!room) throw new RoomError("ROOM_NOT_FOUND", "Room not found or expired.");
+    if (room.gameId !== "connect-4" || !room.game) {
+      throw new RoomError("GAME_NOT_SUPPORTED", "Rematches are not available for this game yet.");
+    }
+
+    const result = addConnectFourRematchVote(room.game, membership.playerId);
+    if (!result.ok) throw new RoomError(result.code, result.message);
+
+    room.game = result.game;
+    this.startRematchIfReady(room);
+    const view = this.serializeRoom(room);
+    this.notifyRoomUpdated(code);
+    return view;
+  }
+
+  requestGameRematch(socketId, payload = {}) {
+    const code = normalizeRoomCode(payload.roomCode, this.codeLength);
+    const membership = this.socketMembership.get(socketId);
+    if (!membership || membership.roomCode !== code) {
+      throw new RoomError("NOT_IN_ROOM", "Join this room before requesting a rematch.");
+    }
+
+    const room = this.rooms.get(code);
+    if (!room) throw new RoomError("ROOM_NOT_FOUND", "Room not found or expired.");
+    if (room.gameId === "tic-tac-toe") return this.requestTicTacToeRematch(socketId, payload);
+    if (room.gameId === "connect-4") return this.requestConnectFourRematch(socketId, payload);
+    if (room.gameId === "ludo") {
+      const result = addLudoRematchVote(room.game, membership.playerId);
+      if (!result.ok) throw new RoomError(result.code, result.message);
+      room.game = result.game;
+      this.startRematchIfReady(room);
+      const view = this.serializeRoom(room);
+      this.notifyRoomUpdated(code);
+      return view;
+    }
+    throw new RoomError("GAME_NOT_SUPPORTED", "Rematches are not available for this game yet.");
+  }
+
+  leaveRoom(socketId) {
+    const membership = this.socketMembership.get(socketId);
+    if (!membership) return null;
+
+    this.socketMembership.delete(socketId);
+    this.removePlayer(membership.roomCode, membership.playerId);
+    return membership.roomCode;
+  }
+
+  disconnect(socketId) {
+    const membership = this.socketMembership.get(socketId);
+    if (!membership) return null;
+
+    this.socketMembership.delete(socketId);
+    const room = this.rooms.get(membership.roomCode);
+    const player = room?.players.get(membership.playerId);
+    if (!player || player.socketId !== socketId) return null;
+
+    player.socketId = null;
+    player.connected = false;
+    player.disconnectedAt = this.now();
+    player.reconnectTimer = this.scheduleTimeout(
+      () => this.removeDisconnectedPlayer(membership.roomCode, player.id),
+      this.reconnectGraceMs,
+    );
+    player.reconnectTimer?.unref?.();
+    this.notifyRoomUpdated(membership.roomCode);
+    return membership.roomCode;
+  }
+
+  getRoom(roomCode) {
+    const room = this.rooms.get(roomCode);
+    return room ? this.serializeRoom(room) : null;
+  }
+
+  getRoomForSocket(socketId) {
+    const membership = this.socketMembership.get(socketId);
+    if (!membership) return null;
+    const room = this.rooms.get(membership.roomCode);
+    const player = room?.players.get(membership.playerId);
+    if (!room || !player) return null;
+    return {
+      roomCode: room.code,
+      gameId: room.gameId,
+      gameName: room.gameName,
+      status: room.status,
+      accountId: player.accountId,
+      playerCount: room.players.size,
+      maxPlayers: room.maxPlayers,
+    };
+  }
+
+  getRoomForAccount(accountId, roomCode) {
+    if (!accountId) return null;
+    const room = this.rooms.get(roomCode);
+    const player = room && [...room.players.values()].find((roomPlayer) => roomPlayer.accountId === accountId);
+    if (!room || !player) return null;
+    return {
+      roomCode: room.code,
+      gameId: room.gameId,
+      gameName: room.gameName,
+      status: room.status,
+      accountId: player.accountId,
+      playerCount: room.players.size,
+      maxPlayers: room.maxPlayers,
+    };
+  }
+
+  getAccountActivity(accountId) {
+    if (!accountId) return null;
+    for (const room of this.rooms.values()) {
+      const player = [...room.players.values()].find((roomPlayer) => roomPlayer.accountId === accountId);
+      if (player) {
+        return {
+          gameName: room.gameName,
+          roomStatus: room.status,
+          isPlaying: room.status === "started",
+        };
+      }
+    }
+    return null;
+  }
+
+  notifyRoomUpdated(roomCode) {
+    const room = this.rooms.get(roomCode);
+    if (room) this.emit("roomUpdated", { roomCode, room: this.serializeRoom(room) });
+  }
+
+  createPlayer(name, socketId, accountId = null, avatarUrl = null) {
+    const resumeToken = randomBytes(32).toString("base64url");
+    return {
+      resumeToken,
+      player: {
+        id: randomUUID(),
+        name,
+        accountId,
+        avatarUrl: typeof avatarUrl === "string" ? avatarUrl : null,
+        socketId,
+        resumeTokenHash: hashToken(resumeToken),
+        connected: true,
+        disconnectedAt: null,
+        reconnectTimer: null,
+        joinedAt: this.now(),
+      },
+    };
+  }
+
+  recordCompletedMatch(room, game) {
+    if (room.matchRecorded || !["won", "draw"].includes(game.status)) return;
+    const roomPlayers = game.players.map((gamePlayer) => room.players.get(gamePlayer.playerId));
+    const accountIds = roomPlayers.map((player) => player?.accountId ?? null);
+    if (accountIds.some((id) => !id) || new Set(accountIds).size !== accountIds.length) return;
+
+    const participants = game.players.map((gamePlayer) => ({
+      playerId: room.players.get(gamePlayer.playerId).accountId,
+      outcome: game.status === "draw"
+        ? "draw"
+        : game.winnerPlayerId === gamePlayer.playerId ? "win" : "loss",
+    }));
+    try {
+      this.onMatchCompleted({
+        matchId: room.matchId,
+        gameId: room.gameId,
+        finishedAt: this.now(),
+        status: game.status,
+        participants,
+      });
+      room.matchRecorded = true;
+      this.emit("matchCompleted", {
+        gameId: room.gameId,
+        matchId: room.matchId,
+        participants: participants.map(({ playerId }) => playerId),
+      });
+    } catch (error) {
+      throw new RoomError("MATCH_RECORDING_FAILED", "Could not save the match result. Please retry your move.", { cause: error });
+    }
+  }
+
+  assertSocketIsAvailable(socketId) {
+    if (this.socketMembership.has(socketId)) {
+      throw new RoomError("ALREADY_IN_ROOM", "Leave your current room before joining another.");
+    }
+  }
+
+  makeSession(room, player, resumeToken) {
+    return {
+      room: this.serializeRoom(room),
+      session: {
+        roomCode: room.code,
+        playerId: player.id,
+        playerName: player.name,
+        resumeToken,
+      },
+    };
+  }
+
+  serializeRoom(room) {
+    return {
+      code: room.code,
+      gameId: room.gameId,
+      gameName: room.gameName,
+      minPlayers: room.minPlayers,
+      maxPlayers: room.maxPlayers,
+      hostPlayerId: room.hostPlayerId,
+      status: room.status,
+      startedAt: room.startedAt,
+      game: room.game,
+      players: [...room.players.values()].map((player) => ({
+        id: player.id,
+        name: player.name,
+        avatarUrl: player.avatarUrl,
+        isHost: player.id === room.hostPlayerId,
+        status: player.connected ? "connected" : "reconnecting",
+      })),
+    };
+  }
+
+  removeDisconnectedPlayer(roomCode, playerId) {
+    const room = this.rooms.get(roomCode);
+    const player = room?.players.get(playerId);
+    if (!room || !player || player.connected) return;
+    this.removePlayer(roomCode, playerId);
+  }
+
+  removePlayer(roomCode, playerId) {
+    const room = this.rooms.get(roomCode);
+    const player = room?.players.get(playerId);
+    if (!room || !player) return;
+
+    if (player.reconnectTimer) {
+      this.cancelTimeout(player.reconnectTimer);
+      player.reconnectTimer = null;
+    }
+    if (player.socketId) this.socketMembership.delete(player.socketId);
+    room.players.delete(playerId);
+
+    if (room.game && room.game.status !== "abandoned") {
+      room.game = {
+        ...room.game,
+        status: "abandoned",
+        phase: room.game.phase ? "finished" : room.game.phase,
+        currentPlayerId: null,
+        abandonedPlayerId: playerId,
+      };
+    }
+
+    if (room.hostPlayerId === playerId) {
+      const nextHost = [...room.players.values()].find((candidate) => candidate.connected);
+      room.hostPlayerId = nextHost?.id ?? null;
+    }
+
+    if (room.players.size === 0) {
+      this.rooms.delete(roomCode);
+      this.emit("roomClosed", { roomCode });
+      return;
+    }
+
+    this.notifyRoomUpdated(roomCode);
+  }
+
+  startRematchIfReady(room) {
+    const game = room.game;
+    if (!game || !game.rematchVotes.length) return false;
+
+    const gamePlayers = game.players.map(({ playerId }) => room.players.get(playerId));
+    if (
+      gamePlayers.some((player) => !player?.connected)
+      || !game.players.every(({ playerId }) => game.rematchVotes.includes(playerId))
+    ) {
+      return false;
+    }
+
+    if (room.gameId === "tic-tac-toe") {
+      room.game = createTicTacToeState(gamePlayers);
+    } else if (room.gameId === "connect-4") {
+      room.game = createConnectFourState(gamePlayers, game.scores);
+    } else if (room.gameId === "ludo") {
+      room.game = createLudoState(gamePlayers, { startedAt: this.now() });
+    } else {
+      return false;
+    }
+    room.matchId = randomUUID();
+    room.matchRecorded = false;
+    return true;
+  }
+}

@@ -1,0 +1,510 @@
+import { createServer } from "node:http";
+import express from "express";
+import { randomUUID } from "node:crypto";
+import { Server } from "socket.io";
+import { readConfig } from "./config.js";
+import { AccountError, PlayerStore } from "./playerStore.js";
+import { RoomError, RoomManager } from "./roomManager.js";
+
+const INVITABLE_GAME_IDS = new Set(["tic-tac-toe", "connect-4"]);
+
+function acknowledge(ack, response) {
+  if (typeof ack === "function") ack(response);
+}
+
+function registerRequest(socket, eventName, handler) {
+  socket.on(eventName, async (payload, ack) => {
+    if (typeof ack !== "function") return;
+    try {
+      const response = await handler(payload, socket);
+      acknowledge(ack, { ok: true, ...response });
+    } catch (error) {
+      if (error instanceof RoomError || error instanceof AccountError) {
+        acknowledge(ack, {
+          ok: false,
+          error: { code: error.code, message: error.message },
+        });
+        return;
+      }
+
+      console.error(`Unhandled error while processing ${eventName}:`, error);
+      acknowledge(ack, {
+        ok: false,
+        error: { code: "INTERNAL_ERROR", message: "The server could not complete that request." },
+      });
+    }
+  });
+}
+
+function accountFor(socket, playerStore, payload, { required = false } = {}) {
+  const token = payload?.authToken;
+  const account = playerStore.getAccountForToken(token);
+  if (token && !account) {
+    throw new AccountError("SESSION_EXPIRED", "Your account session expired. Sign in again.");
+  }
+  if (required && !account) {
+    throw new AccountError("AUTH_REQUIRED", "Sign in to use this feature.");
+  }
+  return account;
+}
+
+function notifySocialUpdate(io, ...playerIds) {
+  for (const playerId of playerIds) io.to(`account:${playerId}`).emit("social:updated");
+}
+
+function createAuthRateLimiter({ now = Date.now, maxAttempts = 10, windowMs = 60_000 } = {}) {
+  const attemptsByAddress = new Map();
+  return (socket) => {
+    const address = socket.handshake.address || socket.id;
+    const currentTime = now();
+    let record = attemptsByAddress.get(address);
+    if (!record || record.resetAt <= currentTime) {
+      record = { count: 0, resetAt: currentTime + windowMs };
+      attemptsByAddress.set(address, record);
+    }
+    if (record.count >= maxAttempts) {
+      throw new AccountError("RATE_LIMITED", "Too many sign-in attempts. Wait a minute and try again.");
+    }
+    record.count += 1;
+    if (attemptsByAddress.size > 2_000) {
+      for (const [key, attempt] of attemptsByAddress) {
+        if (attempt.resetAt <= currentTime) attemptsByAddress.delete(key);
+      }
+    }
+  };
+}
+
+export function createMultiplayerServer({ config = readConfig(), playerStore, roomManager } = {}) {
+  const store = playerStore ?? new PlayerStore(config.databasePath);
+  const app = express();
+  const httpServer = createServer(app);
+  const io = new Server(httpServer, {
+    cors: {
+      origin: config.clientOrigins,
+      methods: ["GET", "POST"],
+    },
+    pingInterval: 25_000,
+    pingTimeout: 20_000,
+  });
+  const rooms = roomManager ?? new RoomManager({
+    codeLength: config.roomCodeLength,
+    reconnectGraceMs: config.playerReconnectGraceMs,
+    onMatchCompleted: (match) => store.recordCompletedMatch(match),
+  });
+  const checkAuthRateLimit = createAuthRateLimiter();
+  const onlineAccounts = new Map();
+  const pendingGameInvitations = new Map();
+  const invitationLifetimeMs = 5 * 60_000;
+
+  const presenceFor = (playerId) => {
+    const online = (onlineAccounts.get(playerId)?.size ?? 0) > 0;
+    return {
+      online,
+      lastSeenAt: online ? null : store.getLastSeen(playerId),
+      activity: rooms.getAccountActivity(playerId),
+    };
+  };
+
+  const publishPresence = (playerId, online) => {
+    const presence = { playerId, ...presenceFor(playerId), online };
+    for (const relatedPlayerId of store.getRelatedPlayerIds(playerId)) {
+      io.to(`account:${relatedPlayerId}`).emit("presence:updated", presence);
+    }
+  };
+
+  const detachAccount = (socket) => {
+    const playerId = socket.data.accountId;
+    if (!playerId) return;
+    socket.data.accountId = null;
+    void socket.leave(`account:${playerId}`);
+    const sockets = onlineAccounts.get(playerId);
+    sockets?.delete(socket.id);
+    if (sockets?.size) return;
+    onlineAccounts.delete(playerId);
+    store.updateLastSeen(playerId);
+    publishPresence(playerId, false);
+  };
+
+  const attachAccount = (socket, account) => {
+    if (socket.data.accountId && socket.data.accountId !== account.id) detachAccount(socket);
+    const wasOnline = (onlineAccounts.get(account.id)?.size ?? 0) > 0;
+    socket.data.accountId = account.id;
+    void socket.join(`account:${account.id}`);
+    if (!onlineAccounts.has(account.id)) onlineAccounts.set(account.id, new Set());
+    onlineAccounts.get(account.id).add(socket.id);
+    if (!wasOnline) publishPresence(account.id, true);
+  };
+
+  const authenticatedAccountFor = (socket, payload, options = {}) => {
+    const account = accountFor(socket, store, payload, options);
+    if (account) attachAccount(socket, account);
+    return account;
+  };
+
+  const decorateContacts = (contacts) => Object.fromEntries(
+    Object.entries(contacts).map(([group, players]) => [group, players.map((player) => ({
+      ...player,
+      ...presenceFor(player.id ?? player.playerId),
+    }))]),
+  );
+
+  const cleanupInvitations = () => {
+    const now = Date.now();
+    for (const [invitationId, invitation] of pendingGameInvitations) {
+      if (invitation.expiresAt > now) continue;
+      pendingGameInvitations.delete(invitationId);
+      io.to(`account:${invitation.toPlayerId}`).emit("game:invitation:closed", { invitationId, reason: "expired" });
+      io.to(`account:${invitation.fromPlayerId}`).emit("game:invitation:status", { invitationId, status: "expired" });
+    }
+  };
+
+  const invitationsFor = (playerId) => {
+    cleanupInvitations();
+    return [...pendingGameInvitations.values()]
+      .filter((invitation) => invitation.toPlayerId === playerId)
+      .map((invitation) => ({
+        invitationId: invitation.invitationId,
+        fromPlayerId: invitation.fromPlayerId,
+        fromUsername: invitation.fromUsername,
+        gameId: invitation.gameId,
+        gameName: invitation.gameName,
+        roomCode: invitation.roomCode,
+        createdAt: invitation.createdAt,
+        expiresAt: invitation.expiresAt,
+      }));
+  };
+
+  app.get("/health", (_request, response) => {
+    response.status(200).json({ status: "ok" });
+  });
+
+  rooms.on("roomUpdated", ({ roomCode, room }) => {
+    io.to(roomCode).emit("room:updated", room);
+  });
+  rooms.on("roomClosed", ({ roomCode }) => {
+    io.to(roomCode).emit("room:closed", { roomCode });
+  });
+  rooms.on("gameStarted", ({ roomCode, room }) => {
+    io.to(roomCode).emit("game:started", room);
+  });
+  rooms.on("matchCompleted", ({ gameId, participants }) => {
+    io.emit("leaderboard:updated", { gameId });
+    io.emit("coins:leaderboard:updated");
+    for (const playerId of participants) {
+      io.to(`account:${playerId}`).emit("wallet:updated", store.getWallet(playerId));
+      io.to(`account:${playerId}`).emit("social:updated");
+    }
+  });
+
+  io.on("connection", (socket) => {
+    registerRequest(socket, "auth:register", async (payload, currentSocket) => {
+      checkAuthRateLimit(currentSocket);
+      const session = store.createAccount(payload);
+      attachAccount(currentSocket, session.player);
+      return session;
+    });
+
+    registerRequest(socket, "auth:login", async (payload, currentSocket) => {
+      checkAuthRateLimit(currentSocket);
+      const session = store.login(payload);
+      attachAccount(currentSocket, session.player);
+      return session;
+    });
+
+    registerRequest(socket, "auth:me", (payload, currentSocket) => ({
+      player: authenticatedAccountFor(currentSocket, payload),
+    }));
+
+    registerRequest(socket, "auth:logout", async (payload, currentSocket) => {
+      const account = accountFor(currentSocket, store, payload);
+      store.logout(payload?.authToken);
+      if (account) detachAccount(currentSocket);
+      return { loggedOut: true };
+    });
+
+    registerRequest(socket, "room:create", async (payload, currentSocket) => {
+      const account = authenticatedAccountFor(currentSocket, payload);
+      const result = rooms.createRoom(currentSocket.id, {
+        playerName: account?.username ?? payload?.playerName,
+        gameId: payload?.gameId,
+        accountId: account?.id ?? null,
+      });
+      await currentSocket.join(result.room.code);
+      rooms.notifyRoomUpdated(result.room.code);
+      return result;
+    });
+
+    registerRequest(socket, "room:join", async (payload, currentSocket) => {
+      const account = authenticatedAccountFor(currentSocket, payload);
+      const result = rooms.joinRoom(currentSocket.id, {
+        roomCode: payload?.roomCode,
+        playerName: account?.username ?? payload?.playerName,
+        accountId: account?.id ?? null,
+      });
+      await currentSocket.join(result.room.code);
+      rooms.notifyRoomUpdated(result.room.code);
+      return result;
+    });
+
+    registerRequest(socket, "room:resume", async (payload, currentSocket) => {
+      const result = rooms.resumeRoom(currentSocket.id, payload);
+      await currentSocket.join(result.room.code);
+      if (result.replacedSocketId) {
+        io.sockets.sockets.get(result.replacedSocketId)?.disconnect(true);
+      }
+      rooms.notifyRoomUpdated(result.room.code);
+      const { replacedSocketId: _replacedSocketId, ...sessionResult } = result;
+      return sessionResult;
+    });
+
+    registerRequest(socket, "room:start", (payload, currentSocket) => ({
+      room: rooms.startRoom(currentSocket.id, payload?.roomCode),
+    }));
+
+    registerRequest(socket, "game:move", (payload, currentSocket) => ({
+      room: rooms.moveGame(currentSocket.id, payload),
+    }));
+
+    registerRequest(socket, "game:rematch", (payload, currentSocket) => ({
+      room: rooms.requestGameRematch(currentSocket.id, payload),
+    }));
+
+    registerRequest(socket, "room:leave", async (_payload, currentSocket) => {
+      const roomCode = rooms.leaveRoom(currentSocket.id);
+      if (roomCode) await currentSocket.leave(roomCode);
+      return { roomCode };
+    });
+
+    registerRequest(socket, "leaderboard:get", (payload, currentSocket) => {
+      const account = authenticatedAccountFor(currentSocket, payload);
+      return {
+        leaderboard: store.getLeaderboard({
+          gameId: payload?.gameId ?? "global",
+          period: payload?.period ?? "all-time",
+          friendsOnly: Boolean(payload?.friendsOnly),
+          viewerId: account?.id ?? null,
+          search: payload?.search ?? "",
+          page: payload?.page ?? 1,
+          pageSize: payload?.pageSize ?? 20,
+        }),
+      };
+    });
+
+    registerRequest(socket, "coins:mine", (payload, currentSocket) => {
+      const account = authenticatedAccountFor(currentSocket, payload, { required: true });
+      return {
+        wallet: store.getWallet(account.id),
+        transactions: store.getCoinHistory(account.id, payload?.limit ?? 50),
+      };
+    });
+
+    registerRequest(socket, "coins:leaderboard", (payload, currentSocket) => {
+      const account = authenticatedAccountFor(currentSocket, payload);
+      return {
+        leaderboard: store.getCoinLeaderboard({
+          viewerId: account?.id ?? null,
+          search: payload?.search ?? "",
+          page: payload?.page ?? 1,
+          pageSize: payload?.pageSize ?? 20,
+        }),
+      };
+    });
+
+    registerRequest(socket, "player:profile", (payload, currentSocket) => {
+      const account = authenticatedAccountFor(currentSocket, payload);
+      const profile = store.getProfile(payload?.playerId, account?.id ?? null);
+      const canSeePresence = account?.id === profile.player.id || store.areFriends(account?.id, profile.player.id);
+      return { profile: { ...profile, presence: canSeePresence ? presenceFor(profile.player.id) : null } };
+    });
+
+    registerRequest(socket, "friends:get", (payload, currentSocket) => {
+      const account = authenticatedAccountFor(currentSocket, payload, { required: true });
+      return decorateContacts(store.getFriends(account.id));
+    });
+
+    registerRequest(socket, "friends:search", (payload, currentSocket) => {
+      const account = authenticatedAccountFor(currentSocket, payload, { required: true });
+      const players = store.searchPlayers(account.id, payload?.query, payload?.limit ?? 20)
+        .map((player) => {
+          const presenceVisible = player.friendship !== "none";
+          return {
+            ...player,
+            ...(presenceVisible ? presenceFor(player.id) : { online: null, lastSeenAt: null, activity: null }),
+            presenceVisible,
+          };
+        });
+      return { players };
+    });
+
+    registerRequest(socket, "friends:request", (payload, currentSocket) => {
+      const account = authenticatedAccountFor(currentSocket, payload, { required: true });
+      const result = store.requestFriend(account.id, payload?.playerId);
+      const profile = store.getProfile(payload.playerId, account.id);
+      notifySocialUpdate(io, account.id, payload.playerId);
+      if (result.status === "pending" && result.created) {
+        io.to(`account:${payload.playerId}`).emit("friend:request:new", {
+          requestId: result.friendshipId,
+          player: { id: account.id, username: account.username, avatarUrl: account.avatarUrl },
+          createdAt: store.now(),
+        });
+      }
+      if (result.status === "accepted") {
+        io.to(`account:${payload.playerId}`).emit("friend:request:accepted", {
+          playerId: account.id,
+          username: account.username,
+          friendshipId: result.friendshipId,
+        });
+      }
+      return { ...result, friendship: profile.friendship };
+    });
+
+    registerRequest(socket, "friends:accept", (payload, currentSocket) => {
+      const account = authenticatedAccountFor(currentSocket, payload, { required: true });
+      const result = store.acceptFriend(account.id, payload?.requestId);
+      notifySocialUpdate(io, account.id, result.playerId);
+      io.to(`account:${result.playerId}`).emit("friend:request:accepted", {
+        playerId: account.id,
+        username: account.username,
+        friendshipId: result.friendshipId,
+      });
+      return result;
+    });
+
+    registerRequest(socket, "friends:cancel", (payload, currentSocket) => {
+      const account = authenticatedAccountFor(currentSocket, payload, { required: true });
+      const result = store.cancelFriendRequest(account.id, payload?.requestId);
+      notifySocialUpdate(io, account.id, result.playerId);
+      return result;
+    });
+
+    registerRequest(socket, "friends:decline", (payload, currentSocket) => {
+      const account = authenticatedAccountFor(currentSocket, payload, { required: true });
+      const result = store.declineFriendRequest(account.id, payload?.requestId);
+      notifySocialUpdate(io, account.id, result.playerId);
+      return result;
+    });
+
+    registerRequest(socket, "friends:remove", (payload, currentSocket) => {
+      const account = authenticatedAccountFor(currentSocket, payload, { required: true });
+      const result = store.removeFriend(account.id, payload?.friendshipId);
+      notifySocialUpdate(io, account.id, result.playerId);
+      return result;
+    });
+
+    registerRequest(socket, "friends:invitations", (payload, currentSocket) => {
+      const account = authenticatedAccountFor(currentSocket, payload, { required: true });
+      return { invitations: invitationsFor(account.id) };
+    });
+
+    registerRequest(socket, "friends:invite", (payload, currentSocket) => {
+      const account = authenticatedAccountFor(currentSocket, payload, { required: true });
+      const targetId = payload?.playerId;
+      if (typeof targetId !== "string" || targetId === account.id || !store.areFriends(account.id, targetId)) {
+        throw new AccountError("FRIEND_REQUIRED", "You can invite accepted friends only.");
+      }
+      const room = rooms.getRoomForSocket(currentSocket.id);
+      if (!room || room.roomCode !== payload?.roomCode || room.accountId !== account.id) {
+        throw new RoomError("NOT_IN_ROOM", "Join this room as your account before inviting a friend.");
+      }
+      if (room.status !== "waiting") {
+        throw new RoomError("GAME_ALREADY_STARTED", "Friends can join while the room is waiting to start.");
+      }
+      if (!INVITABLE_GAME_IDS.has(room.gameId)) {
+        throw new RoomError("GAME_NOT_SUPPORTED", "Friend invitations are available for Tic Tac Toe and Connect 4 right now.");
+      }
+      if (room.playerCount >= room.maxPlayers) {
+        throw new RoomError("ROOM_FULL", "This room is full already.");
+      }
+      if (!(onlineAccounts.get(targetId)?.size ?? 0)) {
+        throw new AccountError("PLAYER_OFFLINE", "That friend is offline right now.");
+      }
+      if (rooms.getAccountActivity(targetId)?.isPlaying) {
+        throw new AccountError("PLAYER_BUSY", "That friend is already playing a game.");
+      }
+      cleanupInvitations();
+      const existing = [...pendingGameInvitations.values()].find((invite) => (
+        invite.fromPlayerId === account.id && invite.toPlayerId === targetId && invite.roomCode === room.roomCode
+      ));
+      if (existing) return { invitation: invitationsFor(targetId).find(({ invitationId }) => invitationId === existing.invitationId) };
+      const invitation = {
+        invitationId: randomUUID(),
+        fromPlayerId: account.id,
+        fromUsername: account.username,
+        toPlayerId: targetId,
+        gameId: room.gameId,
+        gameName: room.gameName,
+        roomCode: room.roomCode,
+        createdAt: Date.now(),
+        expiresAt: Date.now() + invitationLifetimeMs,
+      };
+      pendingGameInvitations.set(invitation.invitationId, invitation);
+      const publicInvitation = invitationsFor(targetId).find(({ invitationId }) => invitationId === invitation.invitationId);
+      io.to(`account:${targetId}`).emit("game:invitation", publicInvitation);
+      return { invitation: publicInvitation };
+    });
+
+    registerRequest(socket, "friends:invitation:decline", (payload, currentSocket) => {
+      const account = authenticatedAccountFor(currentSocket, payload, { required: true });
+      cleanupInvitations();
+      const invitation = pendingGameInvitations.get(payload?.invitationId);
+      if (!invitation || invitation.toPlayerId !== account.id) {
+        throw new AccountError("INVITATION_NOT_FOUND", "That game invitation is no longer available.");
+      }
+      pendingGameInvitations.delete(invitation.invitationId);
+      io.to(`account:${invitation.fromPlayerId}`).emit("game:invitation:status", {
+        invitationId: invitation.invitationId,
+        status: "declined",
+        playerId: account.id,
+        username: account.username,
+      });
+      io.to(`account:${account.id}`).emit("game:invitation:closed", { invitationId: invitation.invitationId, reason: "declined" });
+      return { declined: true };
+    });
+
+    registerRequest(socket, "friends:invitation:accept", async (payload, currentSocket) => {
+      const account = authenticatedAccountFor(currentSocket, payload, { required: true });
+      cleanupInvitations();
+      const invitation = pendingGameInvitations.get(payload?.invitationId);
+      if (!invitation || invitation.toPlayerId !== account.id) {
+        throw new AccountError("INVITATION_NOT_FOUND", "That game invitation is no longer available.");
+      }
+      if (!store.areFriends(invitation.fromPlayerId, account.id)) {
+        pendingGameInvitations.delete(invitation.invitationId);
+        throw new AccountError("FRIEND_REQUIRED", "You are no longer friends with the player who sent this invitation.");
+      }
+      const inviterRoom = rooms.getRoomForAccount(invitation.fromPlayerId, invitation.roomCode);
+      if (!inviterRoom || inviterRoom.roomCode !== invitation.roomCode || inviterRoom.accountId !== invitation.fromPlayerId) {
+        pendingGameInvitations.delete(invitation.invitationId);
+        throw new RoomError("ROOM_NOT_FOUND", "The inviting player has left that room.");
+      }
+      const result = rooms.joinRoom(currentSocket.id, {
+        roomCode: invitation.roomCode,
+        playerName: account.username,
+        accountId: account.id,
+      });
+      await currentSocket.join(result.room.code);
+      rooms.notifyRoomUpdated(result.room.code);
+      pendingGameInvitations.delete(invitation.invitationId);
+      io.to(`account:${invitation.fromPlayerId}`).emit("game:invitation:status", {
+        invitationId: invitation.invitationId,
+        status: "accepted",
+        playerId: account.id,
+        username: account.username,
+      });
+      io.to(`account:${account.id}`).emit("game:invitation:closed", { invitationId: invitation.invitationId, reason: "accepted" });
+      return result;
+    });
+
+    registerRequest(socket, "matches:mine", (payload, currentSocket) => {
+      const account = authenticatedAccountFor(currentSocket, payload, { required: true });
+      return { matches: store.getRecentMatches(account.id, payload?.limit ?? 30) };
+    });
+
+    socket.on("disconnect", () => {
+      detachAccount(socket);
+      rooms.disconnect(socket.id);
+    });
+  });
+
+  return { app, httpServer, io, roomManager: rooms, playerStore: store, config };
+}
