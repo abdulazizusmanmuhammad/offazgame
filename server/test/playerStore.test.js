@@ -74,6 +74,48 @@ test("completed matches award points once and keep global and game totals separa
   }
 });
 
+test("four-player Ludo results award only the winner and duplicate records award nothing twice", () => {
+  const store = new PlayerStore(":memory:");
+  try {
+    const red = account(store, "RedPlayer");
+    const green = account(store, "GreenPlayer");
+    const yellow = account(store, "YellowPlayer");
+    const blue = account(store, "BluePlayer");
+    const finishedAt = Date.UTC(2026, 10, 20, 12);
+    const match = {
+      matchId: "ludo-four-player-match",
+      gameId: "ludo",
+      finishedAt,
+      status: "won",
+      participants: [
+        { playerId: red.id, outcome: "win" },
+        { playerId: green.id, outcome: "loss" },
+        { playerId: yellow.id, outcome: "loss" },
+        { playerId: blue.id, outcome: "loss" },
+      ],
+    };
+
+    assert.equal(store.recordCompletedMatch(match), true);
+    assert.equal(store.recordCompletedMatch(match), false);
+    assert.equal(store.getWallet(red.id).balance, 50);
+    assert.equal(store.getWallet(green.id).balance, 0);
+    const ludoBoard = store.getLeaderboard({ gameId: "ludo" });
+    assert.equal(ludoBoard.entries.find(({ id }) => id === red.id).points, 20);
+    for (const loser of [green, yellow, blue]) {
+      const row = ludoBoard.entries.find(({ id }) => id === loser.id);
+      assert.equal(row.points, 0);
+      assert.equal(row.losses, 1);
+    }
+    assert.equal(store.getRecentMatches(red.id).length, 1);
+    assert.equal(store.getCoinHistory(red.id).length, 1);
+    assert.equal(store.db.prepare("SELECT COUNT(*) AS count FROM matches WHERE id = ?").get(match.matchId).count, 1);
+    assert.equal(store.db.prepare("SELECT COUNT(*) AS count FROM ranking_history WHERE match_id = ?").get(match.matchId).count, 8);
+    assert.equal(store.db.prepare("SELECT COUNT(*) AS count FROM coin_transactions WHERE match_id = ?").get(match.matchId).count, 1);
+  } finally {
+    store.close();
+  }
+});
+
 test("friends, search, and UTC weekly and monthly filters use real match dates", () => {
   let now = Date.UTC(2026, 2, 12, 12);
   const store = new PlayerStore(":memory:", { now: () => now });

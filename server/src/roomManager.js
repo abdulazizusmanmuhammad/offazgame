@@ -423,6 +423,7 @@ export class RoomManager extends EventEmitter {
     if (room.gameId === "tic-tac-toe") return this.requestTicTacToeRematch(socketId, payload);
     if (room.gameId === "connect-4") return this.requestConnectFourRematch(socketId, payload);
     if (room.gameId === "ludo") {
+      if (!room.game) throw new RoomError("GAME_NOT_SUPPORTED", "Rematches are not available for this game yet.");
       const result = addLudoRematchVote(room.game, membership.playerId);
       if (!result.ok) throw new RoomError(result.code, result.message);
       room.game = result.game;

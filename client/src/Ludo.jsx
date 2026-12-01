@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useState } from "react";
-import { Clock3, Crown, Flag, LogOut, RotateCcw, Search, Shield, Sparkles } from "lucide-react";
+import { Clock3, Crown, Flag, RotateCcw, Search, Shield, Sparkles } from "lucide-react";
 import { PlayerAvatar } from "./AccountPanel.jsx";
 import "./Ludo.css";
 
@@ -23,7 +23,6 @@ const BASE_SPOTS = {
   yellow: [[1, 10], [1, 13], [4, 10], [4, 13]],
   blue: [[10, 10], [10, 13], [13, 10], [13, 13]],
 };
-const COLORS = ["red", "green", "yellow", "blue"];
 
 function key(row, column) {
   return `${row},${column}`;
@@ -65,7 +64,6 @@ export default function Ludo({
   const [animatingDice, setAnimatingDice] = useState(false);
   const [busy, setBusy] = useState(false);
   const currentPlayer = game.players.find((player) => player.playerId === game.currentPlayerId);
-  const you = game.players.find((player) => player.playerId === playerId);
   const isMyTurn = connected && game.status === "playing" && game.currentPlayerId === playerId;
   const canChoose = isMyTurn && game.phase === "move";
   const legalTokens = useMemo(() => new Set(game.legalTokenIndexes), [game.legalTokenIndexes]);

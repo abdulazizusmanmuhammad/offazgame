@@ -6,6 +6,7 @@ import {
 import { multiplayerSocket, requestRoomEvent } from "./multiplayer/socket.js";
 import TicTacToe from "./TicTacToe.jsx";
 import ConnectFour from "./ConnectFour.jsx";
+import Ludo from "./Ludo.jsx";
 import LoadingIndicator from "./LoadingIndicator.jsx";
 import AccountPanel from "./AccountPanel.jsx";
 import Leaderboard from "./Leaderboard.jsx";
@@ -73,6 +74,8 @@ function App() {
   const [roomDialog, setRoomDialog] = useState(null);
   const [room, setRoom] = useState(null);
   const [connectFourView, setConnectFourView] = useState("game");
+  const [ludoQueueWaiting, setLudoQueueWaiting] = useState(false);
+  const [ludoQueueBusy, setLudoQueueBusy] = useState(false);
   const [session, setSession] = useState(readSavedSession);
   const [account, setAccount] = useState(null);
   const [accountLoading, setAccountLoading] = useState(true);
@@ -162,6 +165,7 @@ function App() {
       sessionRef.current = null;
       setSession(null);
       setRoom(null);
+      setLudoQueueWaiting(false);
       if (!isLeavingRoomRef.current) {
         setRoomError("This room has closed because all players left.");
       }
@@ -206,6 +210,17 @@ function App() {
       if (status === "declined") setFriendNotice(`${username} declined your game invitation.`);
     };
 
+    const onLudoMatchFound = ({ room: foundRoom, session: foundSession }) => {
+      if (!foundRoom || !foundSession) return;
+      setLudoQueueWaiting(false);
+      setLudoQueueBusy(false);
+      try { sessionStorage.setItem(SESSION_STORAGE_KEY, JSON.stringify(foundSession)); } catch { /* Live room can continue without saved storage. */ }
+      sessionRef.current = foundSession;
+      setSession(foundSession);
+      setRoom(foundRoom);
+      setActiveSection("multiplayer");
+    };
+
     socket.on("connect", onConnect);
     socket.on("disconnect", onDisconnect);
     socket.on("connect_error", onConnectError);
@@ -219,6 +234,7 @@ function App() {
     socket.on("game:invitation", onGameInvitation);
     socket.on("game:invitation:closed", onInvitationClosed);
     socket.on("game:invitation:status", onInvitationStatus);
+    socket.on("ludo:matchmaking:found", onLudoMatchFound);
     socket.connect();
 
     return () => {
@@ -235,6 +251,7 @@ function App() {
       socket.off("game:invitation", onGameInvitation);
       socket.off("game:invitation:closed", onInvitationClosed);
       socket.off("game:invitation:status", onInvitationStatus);
+      socket.off("ludo:matchmaking:found", onLudoMatchFound);
       socket.disconnect();
     };
   }, []);
@@ -296,7 +313,7 @@ function App() {
   };
 
   const selectGameToPlay = (game) => {
-    if (game.id === "tic-tac-toe" || game.id === "connect-4") {
+    if (game.id === "tic-tac-toe" || game.id === "connect-4" || game.id === "ludo") {
       setSelectedGameId(game.id);
       openRoomDialog("create");
       return;
@@ -441,6 +458,70 @@ function App() {
     } catch (error) {
       setRoomError(error.message);
     }
+  };
+
+  const rollLudo = async () => {
+    if (!room) return;
+    setRoomError("");
+    try {
+      const response = await requestRoomEvent("game:move", { roomCode: room.code, action: "roll" });
+      setRoom(response.room);
+    } catch (error) { setRoomError(error.message); }
+  };
+
+  const moveLudoToken = async (tokenIndex) => {
+    if (!room) return;
+    setRoomError("");
+    try {
+      const response = await requestRoomEvent("game:move", { roomCode: room.code, action: "move", tokenIndex });
+      setRoom(response.room);
+    } catch (error) { setRoomError(error.message); }
+  };
+
+  const surrenderLudo = async () => {
+    if (!room) return;
+    setRoomError("");
+    try {
+      const response = await requestRoomEvent("game:surrender", { roomCode: room.code });
+      setRoom(response.room);
+    } catch (error) { setRoomError(error.message); }
+  };
+
+  const joinLudoMatchmaking = async () => {
+    setRoomError("");
+    setLudoQueueBusy(true);
+    try {
+      const response = await requestRoomEvent("ludo:matchmaking:join", {
+        playerName: account?.username ?? playerName,
+      });
+      if (response.queued) {
+        setLudoQueueWaiting(true);
+      } else {
+        rememberSession(response.session, response.room);
+        setLudoQueueWaiting(false);
+      }
+    } catch (error) {
+      setRoomError(error.message);
+      setLudoQueueWaiting(false);
+    } finally {
+      setLudoQueueBusy(false);
+      setActiveSection("multiplayer");
+    }
+  };
+
+  const cancelLudoMatchmaking = async () => {
+    try { await requestRoomEvent("ludo:matchmaking:cancel", {}); } catch (error) { setRoomError(error.message); }
+    setLudoQueueWaiting(false);
+  };
+
+  const findAnotherLudoPlayer = async () => {
+    await leaveRoom();
+    await joinLudoMatchmaking();
+  };
+
+  const returnToDashboard = async () => {
+    await leaveRoom();
+    setActiveSection("games");
   };
 
   const copyRoomCode = async () => {
@@ -657,6 +738,19 @@ function App() {
                         </div>
                       )
                     )}
+                    {room.status === "started" && room.gameId === "ludo" && room.game && (
+                      <Ludo
+                        room={room}
+                        playerId={session?.playerId}
+                        connected={connectionStatus === "connected"}
+                        onRoll={rollLudo}
+                        onMove={moveLudoToken}
+                        onSurrender={surrenderLudo}
+                        onRematch={requestConnectFourRematch}
+                        onFindAnother={findAnotherLudoPlayer}
+                        onReturnToDashboard={returnToDashboard}
+                      />
+                    )}
                     {room.status === "started" && !room.game && (
                       <p className="game-started-message" role="status">
                         <Check size={17} /> Lobby started. This game is not playable yet.
@@ -693,6 +787,16 @@ function App() {
                     <h3>No active room</h3>
                     <p>Create a room or join one with a room code to open a live lobby.</p>
                     {roomError && <p className="form-error" role="alert">{roomError}</p>}
+                    {ludoQueueWaiting ? (
+                      <div className="ludo-queue-status" role="status">
+                        <LoadingIndicator label="Finding another player" />
+                        <button type="button" className="leave-room-button" onClick={cancelLudoMatchmaking}>Cancel search</button>
+                      </div>
+                    ) : (
+                      <button className="create ludo-queue-button" type="button" onClick={joinLudoMatchmaking} disabled={ludoQueueBusy || connectionStatus !== "connected"}>
+                        <Play size={16} /> {ludoQueueBusy ? "Joining queue…" : "Quick Match · Ludo"}
+                      </button>
+                    )}
                     <div className="empty-lobby-actions">
                       <button className="join-room-button" type="button" onClick={() => openRoomDialog("join")}>
                         <DoorOpen size={16} /> Join Room

@@ -5,7 +5,7 @@ import { gameName, games } from "./gameList.js";
 import { PlayerAvatar } from "./AccountPanel.jsx";
 import "./Leaderboard.css";
 
-const inviteGames = games.filter((game) => game.id === "tic-tac-toe" || game.id === "connect-4");
+const inviteGames = games.filter((game) => game.id === "tic-tac-toe" || game.id === "connect-4" || game.id === "ludo");
 
 function MatchRow({ match, onOpenProfile }) {
   return (

@@ -278,10 +278,10 @@ export function createMultiplayerServer({ config = readConfig(), playerStore, ro
 
     registerRequest(socket, "ludo:matchmaking:join", async (payload, currentSocket) => {
       const account = authenticatedAccountFor(currentSocket, payload);
-      const playerName = account?.username ?? payload?.playerName;
+      const playerName = account?.username ?? (payload?.playerName?.trim() || `Guest-${currentSocket.id.slice(0, 5)}`);
       const waitingPlayers = [...ludoMatchmakingQueue.values()]
         .filter((candidate) => candidate.socketId !== currentSocket.id
-          && candidate.accountId !== (account?.id ?? null)
+          && (!account?.id || candidate.accountId !== account.id)
           && io.sockets.sockets.has(candidate.socketId));
       if (!waitingPlayers.length) {
         ludoMatchmakingQueue.set(currentSocket.id, {
@@ -307,7 +307,9 @@ export function createMultiplayerServer({ config = readConfig(), playerStore, ro
         });
         const joined = rooms.joinRoom(currentSocket.id, {
           roomCode: created.room.code,
-          playerName,
+          playerName: queued.playerName.toLocaleLowerCase() === playerName.toLocaleLowerCase()
+            ? `${playerName.slice(0, 18)}-${currentSocket.id.slice(0, 4)}`
+            : playerName,
           accountId: account?.id ?? null,
           avatarUrl: account?.avatarUrl ?? null,
         });
@@ -319,8 +321,11 @@ export function createMultiplayerServer({ config = readConfig(), playerStore, ro
       } catch (error) {
         if (created) {
           rooms.leaveRoom(queued.socketId);
+          rooms.leaveRoom(currentSocket.id);
           await waitingSocket.leave(created.room.code);
+          await currentSocket.leave(created.room.code);
         }
+        if (waitingSocket.connected) ludoMatchmakingQueue.set(queued.socketId, queued);
         ludoMatchmakingQueue.set(currentSocket.id, {
           socketId: currentSocket.id,
           accountId: account?.id ?? null,
