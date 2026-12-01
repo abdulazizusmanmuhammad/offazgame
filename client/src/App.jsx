@@ -34,6 +34,16 @@ const games = [
   { id: "car-racing", name: "Car Racing", players: "2–4 Players", icon: "🏎️", color: "#df873b" },
 ];
 
+const playableGameIds = new Set([
+  "tic-tac-toe",
+  "ludo",
+  "snake-and-ladders",
+  "connect-4",
+  "8-ball-pool",
+]);
+
+const playableGames = games.filter((game) => playableGameIds.has(game.id));
+
 const navigation = [
   { id: "games", label: "Games", icon: Gamepad2 },
   { id: "multiplayer", label: "Multiplayer", icon: Users },
@@ -105,6 +115,17 @@ function App() {
   const socketRef = useRef(multiplayerSocket);
   const sessionRef = useRef(session);
   const isLeavingRoomRef = useRef(false);
+
+  useEffect(() => {
+    const onKeyDown = (event) => {
+      if (event.key !== "Escape") return;
+      if (roomDialog) setRoomDialog(null);
+      if (selectedGame) setSelectedGame(null);
+      if (profilePlayerId) setProfilePlayerId(null);
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [roomDialog, selectedGame, profilePlayerId]);
 
   useEffect(() => {
     sessionRef.current = session;
@@ -734,7 +755,7 @@ function App() {
   return (
     <div className="app">
       <aside className="sidebar">
-        <h2><Gamepad2 /> offAZgame</h2>
+        <h2><img src="/offazgame-logo.png" alt="offAZgame" /></h2>
 
         <nav>
           <p className="nav-title">MENU</p>
@@ -768,7 +789,7 @@ function App() {
           <div>
             <p className="welcome">YOUR LOCAL MULTIPLAYER HUB</p>
             <h1>Let's Play Together<span>.</span></h1>
-            <p className="subtitle">Ten games. One platform. Endless fun.</p>
+            <p className="subtitle">Five playable games. One connected gaming hub.</p>
           </div>
           <div className="header-actions">
             {account && (
@@ -809,19 +830,19 @@ function App() {
                 <h2>Explore Games</h2>
                 <p>Choose your next challenge.</p>
               </div>
-              <span>10 GAMES</span>
+              <span>5 PLAYABLE · 5 COMING SOON</span>
             </div>
 
             <section className="games-grid">
               {games.map((game) => (
-                <article className="game-card" key={game.id}>
+                <article className={`game-card${playableGameIds.has(game.id) ? "" : " coming-soon"}`} key={game.id}>
                   <div className="game-icon" style={{ background: game.color }}>
                     {game.icon}
                   </div>
                   <h3>{game.name}</h3>
                   <p>{game.players}</p>
                   <button type="button" onClick={() => selectGameToPlay(game)}>
-                    <Play size={15} /> Play
+                    <Play size={15} /> {playableGameIds.has(game.id) ? "Play now" : "Coming soon"}
                   </button>
                 </article>
               ))}
@@ -1082,10 +1103,10 @@ function App() {
         )}
 
         {selectedGame && (
-          <div className="modal" role="dialog" aria-modal="true" aria-labelledby="game-dialog-title">
+          <div className="modal" role="dialog" aria-modal="true" aria-labelledby="game-dialog-title" onMouseDown={(event) => event.target === event.currentTarget && setSelectedGame(null)}>
             <div className="modal-content">
               <h2 id="game-dialog-title">{selectedGame.name}</h2>
-              <p>{selectedGame.players} · This game's playable implementation is not included in this phase.</p>
+              <p>{selectedGame.players} · This game is coming soon. Choose one of the five playable games to start now.</p>
               <button type="button" onClick={() => setSelectedGame(null)}>Close</button>
             </div>
           </div>
@@ -1126,7 +1147,7 @@ function App() {
         )}
 
         {roomDialog && (
-          <div className="modal" role="dialog" aria-modal="true" aria-labelledby="room-dialog-title">
+          <div className="modal" role="dialog" aria-modal="true" aria-labelledby="room-dialog-title" onMouseDown={(event) => event.target === event.currentTarget && setRoomDialog(null)}>
             <div className="modal-content room-dialog">
               <h2 id="room-dialog-title">
                 {roomDialog === "create" ? "Create a room" : "Join a room"}
@@ -1160,7 +1181,7 @@ function App() {
                       value={selectedGameId}
                       onChange={(event) => setSelectedGameId(event.target.value)}
                     >
-                      {games.map((game) => (
+                      {playableGames.map((game) => (
                         <option key={game.id} value={game.id}>{game.name}</option>
                       ))}
                     </select>

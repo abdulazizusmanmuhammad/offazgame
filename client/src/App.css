@@ -28,10 +28,13 @@
   letter-spacing: -0.5px;
 }
 
-.sidebar h2 svg {
-  width: 28px;
-  height: 28px;
-  color: var(--purple);
+.sidebar h2 img {
+  display: block;
+  width: clamp(92px, 8vw, 120px);
+  aspect-ratio: 3 / 2;
+  object-fit: cover;
+  object-position: center;
+  border-radius: 8px;
 }
 
 .sidebar nav {
@@ -1099,5 +1102,58 @@
   *::after {
     scroll-behavior: auto !important;
     transition-duration: 0.01ms !important;
+  }
+}
+
+.game-card.coming-soon {
+  border-style: dashed;
+  opacity: 0.78;
+}
+
+.game-card.coming-soon button {
+  background: rgba(255, 255, 255, 0.06);
+  box-shadow: none;
+  color: var(--text-secondary);
+}
+
+@media (min-width: 601px) and (max-width: 820px) {
+  .sidebar h2 img {
+    width: 100px;
+  }
+}
+
+@media (max-width: 600px) {
+  .sidebar {
+    position: sticky;
+    top: 0;
+    padding-top: max(12px, env(safe-area-inset-top));
+    padding-right: max(18px, env(safe-area-inset-right));
+    padding-left: max(18px, env(safe-area-inset-left));
+  }
+  .sidebar h2 img {
+    width: clamp(108px, 34vw, 150px);
+  }
+  .main > header {
+    position: relative;
+  }
+  .header-actions .coin-wallet-chip {
+    max-width: 92px;
+  }
+  .modal {
+    align-items: end;
+    padding: 12px;
+  }
+  .modal-content {
+    width: 100%;
+    max-height: calc(100vh - 24px);
+    overflow-y: auto;
+    border-radius: 18px 18px 12px 12px;
+  }
+  .room-actions {
+    display: grid;
+    grid-template-columns: 1fr 1fr;
+  }
+  .room-actions button {
+    width: 100%;
   }
 }
