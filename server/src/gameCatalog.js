@@ -1,7 +1,7 @@
 export const gameCatalog = Object.freeze({
   "tic-tac-toe": { name: "Tic Tac Toe", minPlayers: 2, maxPlayers: 2 },
   ludo: { name: "Ludo", minPlayers: 2, maxPlayers: 4 },
-  "snake-and-ladders": { name: "Snake & Ladders", minPlayers: 2, maxPlayers: 4 },
+  "snake-and-ladders": { name: "Snakes and Ladders", minPlayers: 2, maxPlayers: 4 },
   "connect-4": { name: "Connect 4", minPlayers: 2, maxPlayers: 2 },
   "rock-paper-scissors": { name: "Rock Paper Scissors", minPlayers: 2, maxPlayers: 2 },
   chess: { name: "Chess", minPlayers: 2, maxPlayers: 2 },

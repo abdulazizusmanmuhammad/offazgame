@@ -269,7 +269,7 @@ export class PlayerStore {
     }
     const validParticipantCount = Array.isArray(participants)
       && participants.length >= 2
-      && participants.length <= (gameId === "ludo" ? 4 : 2);
+      && participants.length <= (["ludo", "snake-and-ladders"].includes(gameId) ? 4 : 2);
     if (!Number.isSafeInteger(finishedAt) || !["won", "draw"].includes(status) || !validParticipantCount) {
       throw new AccountError("INVALID_MATCH", "The completed match data is invalid.");
     }

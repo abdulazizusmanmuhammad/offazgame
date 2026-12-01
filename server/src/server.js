@@ -6,7 +6,7 @@ import { readConfig } from "./config.js";
 import { AccountError, PlayerStore } from "./playerStore.js";
 import { RoomError, RoomManager } from "./roomManager.js";
 
-const INVITABLE_GAME_IDS = new Set(["tic-tac-toe", "connect-4", "ludo", "8-ball-pool"]);
+const INVITABLE_GAME_IDS = new Set(["tic-tac-toe", "connect-4", "ludo", "snake-and-ladders", "8-ball-pool"]);
 
 function acknowledge(ack, response) {
   if (typeof ack === "function") ack(response);
@@ -96,6 +96,7 @@ export function createMultiplayerServer({ config = readConfig(), playerStore, ro
   const pendingGameInvitations = new Map();
   const ludoMatchmakingQueue = new Map();
   const poolMatchmakingQueue = new Map();
+  const snakesMatchmakingQueue = new Map();
   const invitationLifetimeMs = 5 * 60_000;
 
   const presenceFor = (playerId) => {
@@ -409,6 +410,74 @@ export function createMultiplayerServer({ config = readConfig(), playerStore, ro
       cancelled: poolMatchmakingQueue.delete(socket.id),
     }));
 
+    registerRequest(socket, "snakes:matchmaking:join", async (payload, currentSocket) => {
+      const account = authenticatedAccountFor(currentSocket, payload);
+      const playerName = account?.username ?? (typeof payload?.playerName === "string" && payload.playerName.trim()
+        ? payload.playerName.trim()
+        : `Player-${currentSocket.id.slice(0, 5)}`);
+      const waitingPlayers = [...snakesMatchmakingQueue.values()].filter((candidate) => (
+        candidate.socketId !== currentSocket.id
+        && (!account?.id || candidate.accountId !== account.id)
+        && io.sockets.sockets.has(candidate.socketId)
+      ));
+      if (!waitingPlayers.length) {
+        snakesMatchmakingQueue.set(currentSocket.id, {
+          socketId: currentSocket.id,
+          accountId: account?.id ?? null,
+          playerName,
+          avatarUrl: account?.avatarUrl ?? null,
+        });
+        return { queued: true };
+      }
+
+      const queued = waitingPlayers[0];
+      snakesMatchmakingQueue.delete(queued.socketId);
+      const waitingSocket = io.sockets.sockets.get(queued.socketId);
+      if (!waitingSocket) throw new RoomError("MATCH_NOT_FOUND", "That player left the queue. Try again.");
+      let created;
+      try {
+        created = rooms.createRoom(queued.socketId, {
+          playerName: queued.playerName,
+          gameId: "snake-and-ladders",
+          accountId: queued.accountId,
+          avatarUrl: queued.avatarUrl,
+        });
+        const joinName = queued.playerName.toLocaleLowerCase() === playerName.toLocaleLowerCase()
+          ? `${playerName.slice(0, 18)}-${currentSocket.id.slice(0, 4)}`
+          : playerName;
+        const joined = rooms.joinRoom(currentSocket.id, {
+          roomCode: created.room.code,
+          playerName: joinName,
+          accountId: account?.id ?? null,
+          avatarUrl: account?.avatarUrl ?? null,
+        });
+        await Promise.all([waitingSocket.join(created.room.code), currentSocket.join(created.room.code)]);
+        const room = rooms.startRoom(waitingSocket.id, created.room.code);
+        waitingSocket.emit("snakes:matchmaking:found", { room, session: created.session });
+        rooms.notifyRoomUpdated(created.room.code);
+        return { queued: false, room, session: joined.session };
+      } catch (error) {
+        if (created) {
+          rooms.leaveRoom(queued.socketId);
+          rooms.leaveRoom(currentSocket.id);
+          await waitingSocket.leave(created.room.code);
+          await currentSocket.leave(created.room.code);
+        }
+        if (waitingSocket.connected) snakesMatchmakingQueue.set(queued.socketId, queued);
+        snakesMatchmakingQueue.set(currentSocket.id, {
+          socketId: currentSocket.id,
+          accountId: account?.id ?? null,
+          playerName,
+          avatarUrl: account?.avatarUrl ?? null,
+        });
+        throw error;
+      }
+    });
+
+    registerRequest(socket, "snakes:matchmaking:cancel", () => ({
+      cancelled: snakesMatchmakingQueue.delete(socket.id),
+    }));
+
     registerRequest(socket, "room:leave", async (_payload, currentSocket) => {
       const roomCode = rooms.leaveRoom(currentSocket.id);
       if (roomCode) await currentSocket.leave(roomCode);
@@ -644,6 +713,7 @@ export function createMultiplayerServer({ config = readConfig(), playerStore, ro
     socket.on("disconnect", () => {
       ludoMatchmakingQueue.delete(socket.id);
       poolMatchmakingQueue.delete(socket.id);
+      snakesMatchmakingQueue.delete(socket.id);
       detachAccount(socket);
       rooms.disconnect(socket.id);
     });

@@ -32,6 +32,13 @@ import {
   placeCueBall,
   surrenderPoolGame,
 } from "./eightBallPool.js";
+import {
+  addSnakesAndLaddersRematchVote,
+  createSnakesAndLaddersState,
+  finishSnakesAndLaddersAnimation,
+  rollSnakesAndLaddersDie,
+  surrenderSnakesAndLaddersGame,
+} from "./snakesAndLadders.js";
 
 const ROOM_CODE_ALPHABET = "23456789ABCDEFGHJKLMNPQRSTUVWXYZ";
 const ROOM_CODE_ATTEMPTS = 32;
@@ -257,6 +264,8 @@ export class RoomManager extends EventEmitter {
       room.game = createConnectFourState(connectedPlayers);
     } else if (room.gameId === "ludo") {
       room.game = createLudoState(connectedPlayers, { startedAt: room.startedAt });
+    } else if (room.gameId === "snake-and-ladders") {
+      room.game = createSnakesAndLaddersState(connectedPlayers, { startedAt: room.startedAt });
     } else if (room.gameId === "8-ball-pool") {
       room.game = createEightBallPoolState(connectedPlayers, { startedAt: room.startedAt });
     }
@@ -327,11 +336,56 @@ export class RoomManager extends EventEmitter {
       if (payload.action === "roll") return this.rollLudo(socketId, payload);
       if (payload.action === "move") return this.moveLudo(socketId, payload);
     }
+    if (room.gameId === "snake-and-ladders" && payload.action === "roll") {
+      return this.rollSnakesAndLadders(socketId, payload);
+    }
     if (room.gameId === "8-ball-pool") {
       if (payload.action === "shot") return this.shootPool(socketId, payload);
       if (payload.action === "place-cue") return this.placePoolCue(socketId, payload);
     }
     throw new RoomError("GAME_NOT_SUPPORTED", "Moves are not available for this game yet.");
+  }
+
+  rollSnakesAndLadders(socketId, { roomCode } = {}) {
+    const { room, playerId } = this.getActiveSnakesAndLaddersMembership(socketId, roomCode);
+    const result = rollSnakesAndLaddersDie(room.game, playerId, this.rollDie(), { now: this.now });
+    if (!result.ok) throw new RoomError(result.code, result.message);
+    this.recordCompletedMatch(room, result.game);
+    room.game = result.game;
+    room.snakesAndLaddersTimer = this.scheduleTimeout(
+      () => this.finishSnakesAndLaddersTurn(room.code, result.game.lastTurn.id),
+      result.game.lastTurn.durationMs,
+    );
+    room.snakesAndLaddersTimer?.unref?.();
+    const view = this.serializeRoom(room);
+    this.notifyRoomUpdated(room.code);
+    return view;
+  }
+
+  finishSnakesAndLaddersTurn(roomCode, turnId) {
+    const room = this.rooms.get(roomCode);
+    if (!room || room.gameId !== "snake-and-ladders" || room.game?.phase !== "animating"
+      || room.game.lastTurn?.id !== turnId) return null;
+    if (room.snakesAndLaddersTimer) this.cancelTimeout(room.snakesAndLaddersTimer);
+    room.snakesAndLaddersTimer = null;
+    room.game = finishSnakesAndLaddersAnimation(room.game);
+    const view = this.serializeRoom(room);
+    this.notifyRoomUpdated(roomCode);
+    return view;
+  }
+
+  getActiveSnakesAndLaddersMembership(socketId, roomCode) {
+    const code = normalizeRoomCode(roomCode, this.codeLength);
+    const membership = this.socketMembership.get(socketId);
+    if (!membership || membership.roomCode !== code) {
+      throw new RoomError("NOT_IN_ROOM", "Join this room before playing Snakes and Ladders.");
+    }
+    const room = this.rooms.get(code);
+    if (!room) throw new RoomError("ROOM_NOT_FOUND", "Room not found or expired.");
+    if (room.gameId !== "snake-and-ladders" || !room.game || room.status !== "started") {
+      throw new RoomError("GAME_NOT_SUPPORTED", "Snakes and Ladders moves are not available in this room.");
+    }
+    return { room, playerId: membership.playerId };
   }
 
   shootPool(socketId, { roomCode, angle, power } = {}) {
@@ -498,6 +552,16 @@ export class RoomManager extends EventEmitter {
       this.notifyRoomUpdated(code);
       return view;
     }
+    if (room.gameId === "snake-and-ladders") {
+      if (!room.game) throw new RoomError("GAME_NOT_SUPPORTED", "Rematches are not available for this game yet.");
+      const result = addSnakesAndLaddersRematchVote(room.game, membership.playerId);
+      if (!result.ok) throw new RoomError(result.code, result.message);
+      room.game = result.game;
+      this.startRematchIfReady(room);
+      const view = this.serializeRoom(room);
+      this.notifyRoomUpdated(code);
+      return view;
+    }
     if (room.gameId === "8-ball-pool") {
       if (!room.game) throw new RoomError("GAME_NOT_SUPPORTED", "Rematches are not available for this game yet.");
       const result = addPoolRematchVote(room.game, membership.playerId);
@@ -520,6 +584,19 @@ export class RoomManager extends EventEmitter {
     const room = this.rooms.get(code);
     if (!room) throw new RoomError("ROOM_NOT_FOUND", "Room not found or expired.");
     if (room.gameId === "ludo") return this.surrenderLudo(socketId, { roomCode: code });
+    if (room.gameId === "snake-and-ladders") {
+      if (!room.game || room.status !== "started") {
+        throw new RoomError("GAME_NOT_SUPPORTED", "Surrender is not available for this game.");
+      }
+      const result = surrenderSnakesAndLaddersGame(room.game, membership.playerId);
+      if (!result.ok) throw new RoomError(result.code, result.message);
+      if (room.snakesAndLaddersTimer) this.cancelTimeout(room.snakesAndLaddersTimer);
+      room.snakesAndLaddersTimer = null;
+      room.game = result.game;
+      const view = this.serializeRoom(room);
+      this.notifyRoomUpdated(code);
+      return view;
+    }
     if (room.gameId !== "8-ball-pool" || !room.game || room.status !== "started") {
       throw new RoomError("GAME_NOT_SUPPORTED", "Surrender is not available for this game.");
     }
@@ -692,6 +769,8 @@ export class RoomManager extends EventEmitter {
   serializeRoom(room) {
     const game = room.gameId === "8-ball-pool" && room.game?.phase === "animating"
       ? { ...room.game, animationRemainingMs: Math.max(0, room.game.animationEndsAt - this.now()) }
+      : room.gameId === "snake-and-ladders" && room.game?.phase === "animating"
+        ? { ...room.game, animationRemainingMs: Math.max(0, room.game.animationEndsAt - this.now()) }
       : room.game;
     return {
       code: room.code,
@@ -736,8 +815,12 @@ export class RoomManager extends EventEmitter {
       this.cancelTimeout(room.poolShotTimer);
       room.poolShotTimer = null;
     }
+    if (room.snakesAndLaddersTimer) {
+      this.cancelTimeout(room.snakesAndLaddersTimer);
+      room.snakesAndLaddersTimer = null;
+    }
 
-    if (room.gameId === "8-ball-pool" && room.game?.status === "won") {
+    if (["8-ball-pool", "snake-and-ladders"].includes(room.gameId) && room.game?.status === "won") {
       room.game = { ...room.game, phase: "finished", pendingTransition: null, animationEndsAt: null };
     } else if (room.game && room.game.status !== "abandoned") {
       room.game = {
@@ -746,6 +829,8 @@ export class RoomManager extends EventEmitter {
         phase: room.game.phase ? "finished" : room.game.phase,
         currentPlayerId: null,
         abandonedPlayerId: playerId,
+        pendingTransition: null,
+        animationEndsAt: null,
       };
     }
 
@@ -781,6 +866,8 @@ export class RoomManager extends EventEmitter {
       room.game = createConnectFourState(gamePlayers, game.scores);
     } else if (room.gameId === "ludo") {
       room.game = createLudoState(gamePlayers, { startedAt: this.now() });
+    } else if (room.gameId === "snake-and-ladders") {
+      room.game = createSnakesAndLaddersState(gamePlayers, { startedAt: this.now() });
     } else if (room.gameId === "8-ball-pool") {
       room.game = createEightBallPoolState(gamePlayers, { startedAt: this.now() });
     } else {

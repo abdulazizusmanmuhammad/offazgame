@@ -7,6 +7,7 @@ import { multiplayerSocket, requestRoomEvent } from "./multiplayer/socket.js";
 import TicTacToe from "./TicTacToe.jsx";
 import ConnectFour from "./ConnectFour.jsx";
 import Ludo from "./Ludo.jsx";
+import SnakesAndLadders from "./SnakesAndLadders.jsx";
 import EightBallPool from "./EightBallPool.jsx";
 import LoadingIndicator from "./LoadingIndicator.jsx";
 import AccountPanel from "./AccountPanel.jsx";
@@ -22,7 +23,7 @@ const ACCOUNT_TOKEN_KEY = "offazgame.account-token";
 const games = [
   { id: "tic-tac-toe", name: "Tic Tac Toe", players: "2 Players", icon: "❌", color: "#7557ff" },
   { id: "ludo", name: "Ludo", players: "2–4 Players", icon: "🎲", color: "#ff7043" },
-  { id: "snake-and-ladders", name: "Snake & Ladders", players: "2–4 Players", icon: "🐍", color: "#24b47e" },
+  { id: "snake-and-ladders", name: "Snakes and Ladders", players: "2–4 Players", icon: "🐍", color: "#24b47e" },
   { id: "connect-4", name: "Connect 4", players: "2 Players", icon: "🔴", color: "#e9a23b" },
   { id: "8-ball-pool", name: "8 Ball Pool", players: "2 Players", icon: "🎱", color: "#358caa" },
   { id: "rock-paper-scissors", name: "Rock Paper Scissors", players: "2 Players", icon: "✊", color: "#ec65a5" },
@@ -79,6 +80,9 @@ function App() {
   const [ludoQueueBusy, setLudoQueueBusy] = useState(false);
   const [poolQueueWaiting, setPoolQueueWaiting] = useState(false);
   const [poolQueueBusy, setPoolQueueBusy] = useState(false);
+  const [snakesQueueWaiting, setSnakesQueueWaiting] = useState(false);
+  const [snakesQueueBusy, setSnakesQueueBusy] = useState(false);
+  const [snakesView, setSnakesView] = useState("game");
   const [session, setSession] = useState(readSavedSession);
   const [account, setAccount] = useState(null);
   const [accountLoading, setAccountLoading] = useState(true);
@@ -235,6 +239,18 @@ function App() {
       setActiveSection("multiplayer");
     };
 
+    const onSnakesMatchFound = ({ room: foundRoom, session: foundSession }) => {
+      if (!foundRoom || !foundSession) return;
+      setSnakesQueueWaiting(false);
+      setSnakesQueueBusy(false);
+      try { sessionStorage.setItem(SESSION_STORAGE_KEY, JSON.stringify(foundSession)); } catch { /* The live room can continue without saved session storage. */ }
+      sessionRef.current = foundSession;
+      setSession(foundSession);
+      setRoom(foundRoom);
+      setSnakesView("game");
+      setActiveSection("multiplayer");
+    };
+
     socket.on("connect", onConnect);
     socket.on("disconnect", onDisconnect);
     socket.on("connect_error", onConnectError);
@@ -250,6 +266,7 @@ function App() {
     socket.on("game:invitation:status", onInvitationStatus);
     socket.on("ludo:matchmaking:found", onLudoMatchFound);
     socket.on("pool:matchmaking:found", onPoolMatchFound);
+    socket.on("snakes:matchmaking:found", onSnakesMatchFound);
     socket.connect();
 
     return () => {
@@ -268,6 +285,7 @@ function App() {
       socket.off("game:invitation:status", onInvitationStatus);
       socket.off("ludo:matchmaking:found", onLudoMatchFound);
       socket.off("pool:matchmaking:found", onPoolMatchFound);
+      socket.off("snakes:matchmaking:found", onSnakesMatchFound);
       socket.disconnect();
     };
   }, []);
@@ -284,6 +302,7 @@ function App() {
     setSession(nextSession);
     setRoom(nextRoom);
     setConnectFourView("game");
+    setSnakesView("game");
   };
 
   const rememberAccount = (token, player) => {
@@ -329,8 +348,9 @@ function App() {
   };
 
   const selectGameToPlay = (game) => {
-    if (game.id === "tic-tac-toe" || game.id === "connect-4" || game.id === "ludo" || game.id === "8-ball-pool") {
+    if (game.id === "tic-tac-toe" || game.id === "connect-4" || game.id === "ludo" || game.id === "snake-and-ladders" || game.id === "8-ball-pool") {
       setSelectedGameId(game.id);
+      setSnakesView("game");
       openRoomDialog("create");
       return;
     }
@@ -539,6 +559,33 @@ function App() {
     } catch (error) { setRoomError(error.message); }
   };
 
+  const rollSnakesAndLadders = async () => {
+    if (!room) return;
+    setRoomError("");
+    try {
+      const response = await requestRoomEvent("game:move", { roomCode: room.code, action: "roll" });
+      setRoom(response.room);
+    } catch (error) { setRoomError(error.message); }
+  };
+
+  const surrenderSnakesAndLadders = async () => {
+    if (!room) return;
+    setRoomError("");
+    try {
+      const response = await requestRoomEvent("game:surrender", { roomCode: room.code });
+      setRoom(response.room);
+    } catch (error) { setRoomError(error.message); }
+  };
+
+  const requestSnakesAndLaddersRematch = async () => {
+    if (!room) return;
+    setRoomError("");
+    try {
+      const response = await requestRoomEvent("game:rematch", { roomCode: room.code });
+      setRoom(response.room);
+    } catch (error) { setRoomError(error.message); }
+  };
+
   const joinLudoMatchmaking = async () => {
     setRoomError("");
     setLudoQueueBusy(true);
@@ -603,6 +650,35 @@ function App() {
   const findAnotherPoolOpponent = async () => {
     await leaveRoom();
     await joinPoolMatchmaking();
+  };
+
+  const joinSnakesAndLaddersMatchmaking = async () => {
+    setRoomError("");
+    setSnakesQueueBusy(true);
+    try {
+      const response = await requestRoomEvent("snakes:matchmaking:join", { playerName: account?.username ?? playerName });
+      if (response.queued) setSnakesQueueWaiting(true);
+      else {
+        rememberSession(response.session, response.room);
+        setSnakesQueueWaiting(false);
+      }
+    } catch (error) {
+      setRoomError(error.message);
+      setSnakesQueueWaiting(false);
+    } finally {
+      setSnakesQueueBusy(false);
+      setActiveSection("multiplayer");
+    }
+  };
+
+  const cancelSnakesAndLaddersMatchmaking = async () => {
+    try { await requestRoomEvent("snakes:matchmaking:cancel", {}); } catch (error) { setRoomError(error.message); }
+    setSnakesQueueWaiting(false);
+  };
+
+  const findAnotherSnakesAndLaddersMatch = async () => {
+    await leaveRoom();
+    await joinSnakesAndLaddersMatchmaking();
   };
 
   const copyRoomCode = async () => {
@@ -832,6 +908,31 @@ function App() {
                         onReturnToDashboard={returnToDashboard}
                       />
                     )}
+                    {room.status === "started" && room.gameId === "snake-and-ladders" && room.game && (
+                      snakesView === "game" ? (
+                        <SnakesAndLadders
+                          room={room}
+                          playerId={session?.playerId}
+                          connected={connectionStatus === "connected"}
+                          onRoll={rollSnakesAndLadders}
+                          onSurrender={surrenderSnakesAndLadders}
+                          onRematch={requestSnakesAndLaddersRematch}
+                          onFindAnother={findAnotherSnakesAndLaddersMatch}
+                          onReturnToLobby={() => setSnakesView("lobby")}
+                          onReturnToDashboard={returnToDashboard}
+                        />
+                      ) : (
+                        <div className="connect-four-lobby-return">
+                          <div>
+                            <strong>Snakes and Ladders match in progress</strong>
+                            <span>Room {room.code} · {room.players.length} players</span>
+                          </div>
+                          <button type="button" className="create" onClick={() => setSnakesView("game")}>
+                            <Play size={15} /> Return to match
+                          </button>
+                        </div>
+                      )
+                    )}
                     {room.status === "started" && room.gameId === "8-ball-pool" && room.game && (
                       <EightBallPool
                         room={room}
@@ -899,6 +1000,16 @@ function App() {
                     ) : (
                       <button className="create ludo-queue-button" type="button" onClick={joinPoolMatchmaking} disabled={poolQueueBusy || connectionStatus !== "connected"}>
                         <Play size={16} /> {poolQueueBusy ? "Joining queue…" : "Quick Match · 8 Ball Pool"}
+                      </button>
+                    )}
+                    {snakesQueueWaiting ? (
+                      <div className="ludo-queue-status" role="status">
+                        <LoadingIndicator label="Finding a Snakes and Ladders opponent" />
+                        <button type="button" className="leave-room-button" onClick={cancelSnakesAndLaddersMatchmaking}>Cancel search</button>
+                      </div>
+                    ) : (
+                      <button className="create ludo-queue-button" type="button" onClick={joinSnakesAndLaddersMatchmaking} disabled={snakesQueueBusy || connectionStatus !== "connected"}>
+                        <Play size={16} /> {snakesQueueBusy ? "Joining queue…" : "Quick Match · Snakes and Ladders"}
                       </button>
                     )}
                     <div className="empty-lobby-actions">
