@@ -7,6 +7,7 @@ import { multiplayerSocket, requestRoomEvent } from "./multiplayer/socket.js";
 import TicTacToe from "./TicTacToe.jsx";
 import ConnectFour from "./ConnectFour.jsx";
 import Ludo from "./Ludo.jsx";
+import EightBallPool from "./EightBallPool.jsx";
 import LoadingIndicator from "./LoadingIndicator.jsx";
 import AccountPanel from "./AccountPanel.jsx";
 import Leaderboard from "./Leaderboard.jsx";
@@ -76,6 +77,8 @@ function App() {
   const [connectFourView, setConnectFourView] = useState("game");
   const [ludoQueueWaiting, setLudoQueueWaiting] = useState(false);
   const [ludoQueueBusy, setLudoQueueBusy] = useState(false);
+  const [poolQueueWaiting, setPoolQueueWaiting] = useState(false);
+  const [poolQueueBusy, setPoolQueueBusy] = useState(false);
   const [session, setSession] = useState(readSavedSession);
   const [account, setAccount] = useState(null);
   const [accountLoading, setAccountLoading] = useState(true);
@@ -221,6 +224,17 @@ function App() {
       setActiveSection("multiplayer");
     };
 
+    const onPoolMatchFound = ({ room: foundRoom, session: foundSession }) => {
+      if (!foundRoom || !foundSession) return;
+      setPoolQueueWaiting(false);
+      setPoolQueueBusy(false);
+      try { sessionStorage.setItem(SESSION_STORAGE_KEY, JSON.stringify(foundSession)); } catch { /* The live match can continue without session storage. */ }
+      sessionRef.current = foundSession;
+      setSession(foundSession);
+      setRoom(foundRoom);
+      setActiveSection("multiplayer");
+    };
+
     socket.on("connect", onConnect);
     socket.on("disconnect", onDisconnect);
     socket.on("connect_error", onConnectError);
@@ -235,6 +249,7 @@ function App() {
     socket.on("game:invitation:closed", onInvitationClosed);
     socket.on("game:invitation:status", onInvitationStatus);
     socket.on("ludo:matchmaking:found", onLudoMatchFound);
+    socket.on("pool:matchmaking:found", onPoolMatchFound);
     socket.connect();
 
     return () => {
@@ -252,6 +267,7 @@ function App() {
       socket.off("game:invitation:closed", onInvitationClosed);
       socket.off("game:invitation:status", onInvitationStatus);
       socket.off("ludo:matchmaking:found", onLudoMatchFound);
+      socket.off("pool:matchmaking:found", onPoolMatchFound);
       socket.disconnect();
     };
   }, []);
@@ -313,7 +329,7 @@ function App() {
   };
 
   const selectGameToPlay = (game) => {
-    if (game.id === "tic-tac-toe" || game.id === "connect-4" || game.id === "ludo") {
+    if (game.id === "tic-tac-toe" || game.id === "connect-4" || game.id === "ludo" || game.id === "8-ball-pool") {
       setSelectedGameId(game.id);
       openRoomDialog("create");
       return;
@@ -487,6 +503,42 @@ function App() {
     } catch (error) { setRoomError(error.message); }
   };
 
+  const shootPool = async (angle, power) => {
+    if (!room) return;
+    setRoomError("");
+    try {
+      const response = await requestRoomEvent("game:move", { roomCode: room.code, action: "shot", angle, power });
+      setRoom(response.room);
+    } catch (error) { setRoomError(error.message); }
+  };
+
+  const placePoolCue = async ({ x, y }) => {
+    if (!room) return;
+    setRoomError("");
+    try {
+      const response = await requestRoomEvent("game:move", { roomCode: room.code, action: "place-cue", x, y });
+      setRoom(response.room);
+    } catch (error) { setRoomError(error.message); }
+  };
+
+  const surrenderPool = async () => {
+    if (!room) return;
+    setRoomError("");
+    try {
+      const response = await requestRoomEvent("game:surrender", { roomCode: room.code });
+      setRoom(response.room);
+    } catch (error) { setRoomError(error.message); }
+  };
+
+  const requestPoolRematch = async () => {
+    if (!room) return;
+    setRoomError("");
+    try {
+      const response = await requestRoomEvent("game:rematch", { roomCode: room.code });
+      setRoom(response.room);
+    } catch (error) { setRoomError(error.message); }
+  };
+
   const joinLudoMatchmaking = async () => {
     setRoomError("");
     setLudoQueueBusy(true);
@@ -522,6 +574,35 @@ function App() {
   const returnToDashboard = async () => {
     await leaveRoom();
     setActiveSection("games");
+  };
+
+  const joinPoolMatchmaking = async () => {
+    setRoomError("");
+    setPoolQueueBusy(true);
+    try {
+      const response = await requestRoomEvent("pool:matchmaking:join", { playerName: account?.username ?? playerName });
+      if (response.queued) setPoolQueueWaiting(true);
+      else {
+        rememberSession(response.session, response.room);
+        setPoolQueueWaiting(false);
+      }
+    } catch (error) {
+      setRoomError(error.message);
+      setPoolQueueWaiting(false);
+    } finally {
+      setPoolQueueBusy(false);
+      setActiveSection("multiplayer");
+    }
+  };
+
+  const cancelPoolMatchmaking = async () => {
+    try { await requestRoomEvent("pool:matchmaking:cancel", {}); } catch (error) { setRoomError(error.message); }
+    setPoolQueueWaiting(false);
+  };
+
+  const findAnotherPoolOpponent = async () => {
+    await leaveRoom();
+    await joinPoolMatchmaking();
   };
 
   const copyRoomCode = async () => {
@@ -751,6 +832,19 @@ function App() {
                         onReturnToDashboard={returnToDashboard}
                       />
                     )}
+                    {room.status === "started" && room.gameId === "8-ball-pool" && room.game && (
+                      <EightBallPool
+                        room={room}
+                        playerId={session?.playerId}
+                        connected={connectionStatus === "connected"}
+                        onShoot={shootPool}
+                        onPlaceCue={placePoolCue}
+                        onSurrender={surrenderPool}
+                        onRematch={requestPoolRematch}
+                        onFindAnother={findAnotherPoolOpponent}
+                        onReturnToDashboard={returnToDashboard}
+                      />
+                    )}
                     {room.status === "started" && !room.game && (
                       <p className="game-started-message" role="status">
                         <Check size={17} /> Lobby started. This game is not playable yet.
@@ -795,6 +889,16 @@ function App() {
                     ) : (
                       <button className="create ludo-queue-button" type="button" onClick={joinLudoMatchmaking} disabled={ludoQueueBusy || connectionStatus !== "connected"}>
                         <Play size={16} /> {ludoQueueBusy ? "Joining queue…" : "Quick Match · Ludo"}
+                      </button>
+                    )}
+                    {poolQueueWaiting ? (
+                      <div className="ludo-queue-status" role="status">
+                        <LoadingIndicator label="Finding a pool opponent" />
+                        <button type="button" className="leave-room-button" onClick={cancelPoolMatchmaking}>Cancel search</button>
+                      </div>
+                    ) : (
+                      <button className="create ludo-queue-button" type="button" onClick={joinPoolMatchmaking} disabled={poolQueueBusy || connectionStatus !== "connected"}>
+                        <Play size={16} /> {poolQueueBusy ? "Joining queue…" : "Quick Match · 8 Ball Pool"}
                       </button>
                     )}
                     <div className="empty-lobby-actions">

@@ -24,6 +24,14 @@ import {
   rollLudoDie,
   surrenderLudoGame,
 } from "./ludo.js";
+import {
+  addPoolRematchVote,
+  applyPoolShot,
+  createEightBallPoolState,
+  finishPoolShotAnimation,
+  placeCueBall,
+  surrenderPoolGame,
+} from "./eightBallPool.js";
 
 const ROOM_CODE_ALPHABET = "23456789ABCDEFGHJKLMNPQRSTUVWXYZ";
 const ROOM_CODE_ATTEMPTS = 32;
@@ -249,6 +257,8 @@ export class RoomManager extends EventEmitter {
       room.game = createConnectFourState(connectedPlayers);
     } else if (room.gameId === "ludo") {
       room.game = createLudoState(connectedPlayers, { startedAt: room.startedAt });
+    } else if (room.gameId === "8-ball-pool") {
+      room.game = createEightBallPoolState(connectedPlayers, { startedAt: room.startedAt });
     }
     const view = this.serializeRoom(room);
     this.notifyRoomUpdated(code);
@@ -317,7 +327,63 @@ export class RoomManager extends EventEmitter {
       if (payload.action === "roll") return this.rollLudo(socketId, payload);
       if (payload.action === "move") return this.moveLudo(socketId, payload);
     }
+    if (room.gameId === "8-ball-pool") {
+      if (payload.action === "shot") return this.shootPool(socketId, payload);
+      if (payload.action === "place-cue") return this.placePoolCue(socketId, payload);
+    }
     throw new RoomError("GAME_NOT_SUPPORTED", "Moves are not available for this game yet.");
+  }
+
+  shootPool(socketId, { roomCode, angle, power } = {}) {
+    const { room, playerId } = this.getActivePoolMembership(socketId, roomCode);
+    const result = applyPoolShot(room.game, playerId, { angle, power }, { now: this.now });
+    if (!result.ok) throw new RoomError(result.code, result.message);
+    this.recordCompletedMatch(room, result.game);
+    room.game = result.game;
+    room.poolShotTimer = this.scheduleTimeout(
+      () => this.finishPoolShot(room.code, result.game.lastShot.id),
+      result.game.lastShot.durationMs,
+    );
+    room.poolShotTimer?.unref?.();
+    const view = this.serializeRoom(room);
+    this.notifyRoomUpdated(room.code);
+    return view;
+  }
+
+  placePoolCue(socketId, { roomCode, x, y } = {}) {
+    const { room, playerId } = this.getActivePoolMembership(socketId, roomCode);
+    const result = placeCueBall(room.game, playerId, { x, y });
+    if (!result.ok) throw new RoomError(result.code, result.message);
+    room.game = result.game;
+    const view = this.serializeRoom(room);
+    this.notifyRoomUpdated(room.code);
+    return view;
+  }
+
+  finishPoolShot(roomCode, shotId) {
+    const room = this.rooms.get(roomCode);
+    if (!room || room.gameId !== "8-ball-pool" || room.game?.phase !== "animating"
+      || room.game.lastShot?.id !== shotId) return null;
+    if (room.poolShotTimer) this.cancelTimeout(room.poolShotTimer);
+    room.poolShotTimer = null;
+    room.game = finishPoolShotAnimation(room.game);
+    const view = this.serializeRoom(room);
+    this.notifyRoomUpdated(roomCode);
+    return view;
+  }
+
+  getActivePoolMembership(socketId, roomCode) {
+    const code = normalizeRoomCode(roomCode, this.codeLength);
+    const membership = this.socketMembership.get(socketId);
+    if (!membership || membership.roomCode !== code) {
+      throw new RoomError("NOT_IN_ROOM", "Join this room before playing 8 Ball Pool.");
+    }
+    const room = this.rooms.get(code);
+    if (!room) throw new RoomError("ROOM_NOT_FOUND", "Room not found or expired.");
+    if (room.gameId !== "8-ball-pool" || !room.game || room.status !== "started") {
+      throw new RoomError("GAME_NOT_SUPPORTED", "Pool actions are not available in this room.");
+    }
+    return { room, playerId: membership.playerId };
   }
 
   rollLudo(socketId, { roomCode } = {}) {
@@ -432,7 +498,39 @@ export class RoomManager extends EventEmitter {
       this.notifyRoomUpdated(code);
       return view;
     }
+    if (room.gameId === "8-ball-pool") {
+      if (!room.game) throw new RoomError("GAME_NOT_SUPPORTED", "Rematches are not available for this game yet.");
+      const result = addPoolRematchVote(room.game, membership.playerId);
+      if (!result.ok) throw new RoomError(result.code, result.message);
+      room.game = result.game;
+      this.startRematchIfReady(room);
+      const view = this.serializeRoom(room);
+      this.notifyRoomUpdated(code);
+      return view;
+    }
     throw new RoomError("GAME_NOT_SUPPORTED", "Rematches are not available for this game yet.");
+  }
+
+  surrenderGame(socketId, { roomCode } = {}) {
+    const code = normalizeRoomCode(roomCode, this.codeLength);
+    const membership = this.socketMembership.get(socketId);
+    if (!membership || membership.roomCode !== code) {
+      throw new RoomError("NOT_IN_ROOM", "Join this room before surrendering.");
+    }
+    const room = this.rooms.get(code);
+    if (!room) throw new RoomError("ROOM_NOT_FOUND", "Room not found or expired.");
+    if (room.gameId === "ludo") return this.surrenderLudo(socketId, { roomCode: code });
+    if (room.gameId !== "8-ball-pool" || !room.game || room.status !== "started") {
+      throw new RoomError("GAME_NOT_SUPPORTED", "Surrender is not available for this game.");
+    }
+    const result = surrenderPoolGame(room.game, membership.playerId);
+    if (!result.ok) throw new RoomError(result.code, result.message);
+    if (room.poolShotTimer) this.cancelTimeout(room.poolShotTimer);
+    room.poolShotTimer = null;
+    room.game = result.game;
+    const view = this.serializeRoom(room);
+    this.notifyRoomUpdated(code);
+    return view;
   }
 
   leaveRoom(socketId) {
@@ -592,6 +690,9 @@ export class RoomManager extends EventEmitter {
   }
 
   serializeRoom(room) {
+    const game = room.gameId === "8-ball-pool" && room.game?.phase === "animating"
+      ? { ...room.game, animationRemainingMs: Math.max(0, room.game.animationEndsAt - this.now()) }
+      : room.game;
     return {
       code: room.code,
       gameId: room.gameId,
@@ -601,7 +702,7 @@ export class RoomManager extends EventEmitter {
       hostPlayerId: room.hostPlayerId,
       status: room.status,
       startedAt: room.startedAt,
-      game: room.game,
+      game,
       players: [...room.players.values()].map((player) => ({
         id: player.id,
         name: player.name,
@@ -631,7 +732,14 @@ export class RoomManager extends EventEmitter {
     if (player.socketId) this.socketMembership.delete(player.socketId);
     room.players.delete(playerId);
 
-    if (room.game && room.game.status !== "abandoned") {
+    if (room.poolShotTimer) {
+      this.cancelTimeout(room.poolShotTimer);
+      room.poolShotTimer = null;
+    }
+
+    if (room.gameId === "8-ball-pool" && room.game?.status === "won") {
+      room.game = { ...room.game, phase: "finished", pendingTransition: null, animationEndsAt: null };
+    } else if (room.game && room.game.status !== "abandoned") {
       room.game = {
         ...room.game,
         status: "abandoned",
@@ -673,6 +781,8 @@ export class RoomManager extends EventEmitter {
       room.game = createConnectFourState(gamePlayers, game.scores);
     } else if (room.gameId === "ludo") {
       room.game = createLudoState(gamePlayers, { startedAt: this.now() });
+    } else if (room.gameId === "8-ball-pool") {
+      room.game = createEightBallPoolState(gamePlayers, { startedAt: this.now() });
     } else {
       return false;
     }
