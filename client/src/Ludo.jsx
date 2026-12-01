@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useState } from "react";
-import { Clock3, Crown, Flag, RotateCcw, Search, Shield, Sparkles } from "lucide-react";
+import { Clock3, Crown, Flag, LogOut, RotateCcw, Search, Shield, Sparkles } from "lucide-react";
 import { PlayerAvatar } from "./AccountPanel.jsx";
 import "./Ludo.css";
 
@@ -61,7 +61,6 @@ export default function Ludo({
   const game = room.game;
   const [elapsed, setElapsed] = useState(0);
   const [selectedToken, setSelectedToken] = useState(null);
-  const [animatingDice, setAnimatingDice] = useState(false);
   const [busy, setBusy] = useState(false);
   const currentPlayer = game.players.find((player) => player.playerId === game.currentPlayerId);
   const isMyTurn = connected && game.status === "playing" && game.currentPlayerId === playerId;
@@ -76,15 +75,6 @@ export default function Ludo({
     const timer = window.setInterval(update, 1000);
     return () => window.clearInterval(timer);
   }, [game.startedAt, game.status, room.startedAt]);
-
-  useEffect(() => {
-    if (!game.lastRoll) return undefined;
-    setAnimatingDice(true);
-    const timer = window.setTimeout(() => setAnimatingDice(false), 650);
-    return () => window.clearTimeout(timer);
-  }, [game.turnCount]);
-
-  useEffect(() => setSelectedToken(null), [game.moveCount, game.currentPlayerId, game.phase]);
 
   const tokensByCell = new Map();
   game.players.forEach((player) => {
@@ -109,7 +99,7 @@ export default function Ludo({
 
   const chooseToken = async (tokenIndex) => {
     if (!legalTokens.has(tokenIndex) || busy) return;
-    setSelectedToken(tokenIndex);
+    setSelectedToken({ tokenIndex, moveCount: game.moveCount, currentPlayerId: game.currentPlayerId, phase: game.phase });
     setBusy(true);
     await onMove(tokenIndex);
     setBusy(false);
@@ -183,7 +173,7 @@ export default function Ludo({
                       return (
                         <button
                           type="button"
-                          className={`ludo-token ${player.color}${isMovable ? " movable" : ""}${selectedToken === tokenIndex && player.playerId === playerId ? " selected" : ""}${progress === 58 ? " complete" : ""}`}
+                          className={`ludo-token ${player.color}${isMovable ? " movable" : ""}${selectedToken?.tokenIndex === tokenIndex && selectedToken.moveCount === game.moveCount && selectedToken.currentPlayerId === game.currentPlayerId && selectedToken.phase === game.phase && player.playerId === playerId ? " selected" : ""}${progress === 58 ? " complete" : ""}`}
                           key={`${player.playerId}-${tokenIndex}`}
                           onClick={() => isMovable && chooseToken(tokenIndex)}
                           disabled={!isMovable || busy}
@@ -204,7 +194,7 @@ export default function Ludo({
         </div>
 
         <aside className="ludo-side-panel">
-          <div className={`ludo-die ${animatingDice ? "rolling" : ""}`} aria-label={`Dice ${game.dieValue ?? game.lastRoll?.value ?? "not rolled"}`}>
+          <div key={game.turnCount} className={`ludo-die ${game.turnCount > 0 ? "rolling" : ""}`} aria-label={`Dice ${game.dieValue ?? game.lastRoll?.value ?? "not rolled"}`}>
             {game.dieValue ?? game.lastRoll?.value ?? "?"}
           </div>
           {game.status === "playing" ? (

@@ -14,7 +14,8 @@ import {
 function players(count = 2) {
   const seats = count === 2 ? ["red", "yellow"]
     : count === 3 ? ["red", "green", "blue"]
-      : ["red", "green", "yellow", "blue"];
+      : count === 1 ? ["red"]
+        : ["red", "green", "yellow", "blue"];
   return seats.map((color) => ({ id: color, name: `${color} player` }));
 }
 
