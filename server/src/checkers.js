@@ -245,7 +245,7 @@ export function finishCheckersByTimeout(game, now = Date.now()) {
 export function offerCheckersDraw(game, playerId) {
   if (game.status !== "playing") return { ok: false, code: "GAME_NOT_ACTIVE", message: "This checkers game has ended." };
   if (!game.players.some((player) => player.playerId === playerId)) return { ok: false, code: "NOT_A_PLAYER", message: "You are not in this checkers game." };
-  if (game.drawOfferBy === playerId) return { ok: false, code: "DRAW_ALREADY_OFFERED", message: "You already offered a draw." };
+  if (game.drawOfferBy) return { ok: false, code: "DRAW_ALREADY_OFFERED", message: "There is already a pending draw offer." };
   return { ok: true, game: { ...game, drawOfferBy: playerId } };
 }
 

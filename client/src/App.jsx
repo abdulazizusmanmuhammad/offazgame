@@ -10,6 +10,7 @@ import Ludo from "./Ludo.jsx";
 import SnakesAndLadders from "./SnakesAndLadders.jsx";
 import EightBallPool from "./EightBallPool.jsx";
 import ChessGame from "./ChessGame.jsx";
+import CheckersGame from "./CheckersGame.jsx";
 import RockPaperScissors from "./RockPaperScissors.jsx";
 import LoadingIndicator from "./LoadingIndicator.jsx";
 import AccountPanel, { PlayerAvatar } from "./AccountPanel.jsx";
@@ -44,6 +45,7 @@ const playableGameIds = new Set([
   "8-ball-pool",
   "rock-paper-scissors",
   "chess",
+  "checkers",
 ]);
 
 const playableGames = games.filter((game) => playableGameIds.has(game.id));
@@ -96,6 +98,8 @@ function App() {
   const [ludoQueueBusy, setLudoQueueBusy] = useState(false);
   const [chessQueueWaiting, setChessQueueWaiting] = useState(false);
   const [chessQueueBusy, setChessQueueBusy] = useState(false);
+  const [checkersQueueWaiting, setCheckersQueueWaiting] = useState(false);
+  const [checkersQueueBusy, setCheckersQueueBusy] = useState(false);
   const [rpsQueueWaiting, setRpsQueueWaiting] = useState(false);
   const [rpsQueueBusy, setRpsQueueBusy] = useState(false);
   const [poolQueueWaiting, setPoolQueueWaiting] = useState(false);
@@ -287,6 +291,17 @@ function App() {
       setActiveSection("multiplayer");
     };
 
+    const onCheckersMatchFound = ({ room: foundRoom, session: foundSession }) => {
+      if (!foundRoom || !foundSession) return;
+      setCheckersQueueWaiting(false);
+      setCheckersQueueBusy(false);
+      try { sessionStorage.setItem(SESSION_STORAGE_KEY, JSON.stringify(foundSession)); } catch { /* The match continues without saved session storage. */ }
+      sessionRef.current = foundSession;
+      setSession(foundSession);
+      setRoom(foundRoom);
+      setActiveSection("multiplayer");
+    };
+
     const onRpsMatchFound = ({ room: foundRoom, session: foundSession }) => {
       if (!foundRoom || !foundSession) return;
       setRpsQueueWaiting(false);
@@ -339,6 +354,7 @@ function App() {
     socket.on("ludo:matchmaking:found", onLudoMatchFound);
     socket.on("pool:matchmaking:found", onPoolMatchFound);
     socket.on("rps:matchmaking:found", onRpsMatchFound);
+    socket.on("checkers:matchmaking:found", onCheckersMatchFound);
     socket.on("chess:matchmaking:found", onChessMatchFound);
     socket.on("snakes:matchmaking:found", onSnakesMatchFound);
     socket.connect();
@@ -362,6 +378,7 @@ function App() {
       socket.off("ludo:matchmaking:found", onLudoMatchFound);
       socket.off("pool:matchmaking:found", onPoolMatchFound);
       socket.off("rps:matchmaking:found", onRpsMatchFound);
+      socket.off("checkers:matchmaking:found", onCheckersMatchFound);
       socket.off("chess:matchmaking:found", onChessMatchFound);
       socket.off("snakes:matchmaking:found", onSnakesMatchFound);
       socket.disconnect();
@@ -539,6 +556,24 @@ function App() {
     } catch (error) {
       setRoomError(error.message);
     }
+  };
+
+  const playCheckersAction = async (action, move = {}) => {
+    if (!room) return;
+    setRoomError("");
+    try {
+      const response = await requestRoomEvent("game:move", { roomCode: room.code, action, ...move });
+      setRoom(response.room);
+    } catch (error) { setRoomError(error.message); }
+  };
+
+  const requestCheckersRematch = async () => {
+    if (!room) return;
+    setRoomError("");
+    try {
+      const response = await requestRoomEvent("game:rematch", { roomCode: room.code });
+      setRoom(response.room);
+    } catch (error) { setRoomError(error.message); }
   };
 
   const playRpsAction = async (action, move = {}) => {
@@ -759,6 +794,22 @@ function App() {
   const cancelChessMatchmaking = async () => {
     try { await requestRoomEvent("chess:matchmaking:cancel", {}); } catch (error) { setRoomError(error.message); }
     setChessQueueWaiting(false);
+  };
+
+  const joinCheckersMatchmaking = async () => {
+    setRoomError("");
+    setCheckersQueueBusy(true);
+    try {
+      const response = await requestRoomEvent("checkers:matchmaking:join", { playerName: account?.username ?? playerName });
+      if (response.queued) setCheckersQueueWaiting(true);
+      else { rememberSession(response.session, response.room); setCheckersQueueWaiting(false); }
+    } catch (error) { setRoomError(error.message); setCheckersQueueWaiting(false); }
+    finally { setCheckersQueueBusy(false); setActiveSection("multiplayer"); }
+  };
+
+  const cancelCheckersMatchmaking = async () => {
+    try { await requestRoomEvent("checkers:matchmaking:cancel", {}); } catch (error) { setRoomError(error.message); }
+    setCheckersQueueWaiting(false);
   };
 
   const joinRpsMatchmaking = async () => {
@@ -1064,6 +1115,9 @@ function App() {
                     {room.status === "started" && room.gameId === "rock-paper-scissors" && room.game && (
                       <RockPaperScissors room={room} playerId={session?.playerId} connected={connectionStatus === "connected"} onAction={playRpsAction} onRematch={requestRpsRematch} />
                     )}
+                    {room.status === "started" && room.gameId === "checkers" && room.game && (
+                      <CheckersGame room={room} playerId={session?.playerId} connected={connectionStatus === "connected"} onAction={playCheckersAction} onRematch={requestCheckersRematch} />
+                    )}
                     {room.status === "started" && room.gameId === "chess" && room.game && (
                       <ChessGame room={room} playerId={session?.playerId} connected={connectionStatus === "connected"} onAction={playChessAction} onRematch={requestChessRematch} />
                     )}
@@ -1162,6 +1216,16 @@ function App() {
                     ) : (
                       <button className="create ludo-queue-button" type="button" onClick={joinLudoMatchmaking} disabled={ludoQueueBusy || connectionStatus !== "connected"}>
                         <Play size={16} /> {ludoQueueBusy ? "Joining queue…" : "Quick Match · Ludo"}
+                      </button>
+                    )}
+                    {checkersQueueWaiting ? (
+                      <div className="ludo-queue-status" role="status">
+                        <LoadingIndicator label="Finding a Checkers opponent" />
+                        <button type="button" className="leave-room-button" onClick={cancelCheckersMatchmaking}>Cancel search</button>
+                      </div>
+                    ) : (
+                      <button className="create ludo-queue-button" type="button" onClick={joinCheckersMatchmaking} disabled={checkersQueueBusy || connectionStatus !== "connected"}>
+                        <Play size={16} /> {checkersQueueBusy ? "Joining queue…" : "Quick Match · Checkers"}
                       </button>
                     )}
                     {chessQueueWaiting ? (

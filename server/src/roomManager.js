@@ -1,4 +1,4 @@
-import { EventEmitter } from "node:events";
+﻿import { EventEmitter } from "node:events";
 import {
   createHash,
   randomBytes,
@@ -74,7 +74,7 @@ function normalizePlayerName(value) {
 
   const name = value.trim();
   if (!name || name.length > 24 || /[\u0000-\u001f\u007f]/.test(name)) {
-    throw new RoomError("INVALID_NAME", "Player names must be 1–24 characters.");
+    throw new RoomError("INVALID_NAME", "Player names must be 1â€“24 characters.");
   }
   return name;
 }
@@ -1042,7 +1042,9 @@ export class RoomManager extends EventEmitter {
   }
 
   serializeRoom(room) {
-    const game = room.gameId === "rock-paper-scissors" && room.game
+    const game = room.gameId === "checkers" && room.game
+      ? refreshCheckersState(room.game, this.now())
+      : room.gameId === "rock-paper-scissors" && room.game
       ? serializeRockPaperScissorsState(room.game, this.now())
       : room.gameId === "chess" && room.game
       ? refreshChessState(room.game, this.now())
@@ -1174,3 +1176,4 @@ export class RoomManager extends EventEmitter {
     return true;
   }
 }
+

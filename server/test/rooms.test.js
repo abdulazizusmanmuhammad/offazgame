@@ -650,3 +650,68 @@ test("RPS quick matchmaking pairs players and supports queue cancellation", asyn
 
 
 
+
+test("Checkers server enforces turns, survives reconnects, and records secure match rewards", async () => {
+  const harness = await startHarness();
+  try {
+    const redSocket = await harness.connect();
+    const blackSocket = await harness.connect();
+    const redAccount = await request(redSocket, "auth:register", { username: "CheckersRed", password: "secure checkers password" });
+    const blackAccount = await request(blackSocket, "auth:register", { username: "CheckersBlack", password: "secure checkers password" });
+    const created = await request(redSocket, "room:create", { playerName: "CheckersRed", gameId: "checkers", authToken: redAccount.token });
+    const joined = await request(blackSocket, "room:join", { playerName: "CheckersBlack", roomCode: created.room.code, authToken: blackAccount.token });
+    const started = await request(redSocket, "room:start", { roomCode: created.room.code });
+    assert.equal(started.room.game.turn, "black");
+    assert.equal(started.room.game.players[0].color, "red");
+    assert.equal(started.room.game.legalMoves.length, 7);
+
+    const outOfTurn = await request(redSocket, "game:move", { roomCode: created.room.code, action: "move", from: 42, to: 33 });
+    assert.equal(outOfTurn.ok, false);
+    assert.equal(outOfTurn.error.code, "NOT_YOUR_TURN");
+    const openingMove = await request(blackSocket, "game:move", { roomCode: created.room.code, action: "move", from: 17, to: 24 });
+    assert.equal(openingMove.room.game.board[24].color, "black");
+    assert.equal(openingMove.room.game.turn, "red");
+
+    const disconnected = waitForRoom(redSocket, (room) => room.players.find((player) => player.id === joined.session.playerId)?.status === "reconnecting");
+    blackSocket.disconnect();
+    await disconnected;
+    const resumedSocket = await harness.connect();
+    const resumed = await request(resumedSocket, "room:resume", joined.session);
+    assert.equal(resumed.ok, true);
+    assert.equal(resumed.room.game.board[24].color, "black");
+
+    const resigned = await request(redSocket, "game:move", { roomCode: created.room.code, action: "resign" });
+    assert.equal(resigned.room.game.status, "won");
+    assert.equal(resigned.room.game.winnerPlayerId, joined.session.playerId);
+    assert.equal(harness.service.playerStore.getWallet(blackAccount.player.id).balance, 50);
+    assert.equal(harness.service.playerStore.getWallet(redAccount.player.id).balance, 0);
+    assert.equal(harness.service.playerStore.getLeaderboard({ gameId: "checkers" }).entries.find(({ id }) => id === blackAccount.player.id).points, 20);
+    const blackRematchVote = await request(resumedSocket, "game:rematch", { roomCode: created.room.code });
+    assert.equal(blackRematchVote.room.game.rematchVotes.length, 1);
+    const rematch = await request(redSocket, "game:rematch", { roomCode: created.room.code });
+    assert.equal(rematch.room.game.status, "playing");
+    assert.equal(rematch.room.game.players.find(({ playerId }) => playerId === joined.session.playerId).color, "red");
+  } finally {
+    await harness.close();
+  }
+});
+
+test("Checkers quick matchmaking pairs players and supports cancellation", async () => {
+  const harness = await startHarness();
+  try {
+    const first = await harness.connect();
+    const second = await harness.connect();
+    assert.equal((await request(first, "checkers:matchmaking:join", { playerName: "CheckerQueueOne" })).queued, true);
+    const matched = await request(second, "checkers:matchmaking:join", { playerName: "CheckerQueueTwo" });
+    assert.equal(matched.queued, false);
+    assert.equal(matched.room.gameId, "checkers");
+    assert.equal(matched.room.game.turn, "black");
+    const third = await harness.connect();
+    assert.equal((await request(third, "checkers:matchmaking:join", { playerName: "CheckerQueueThree" })).queued, true);
+    assert.equal((await request(third, "checkers:matchmaking:cancel", {})).cancelled, true);
+  } finally {
+    await harness.close();
+  }
+});
+
+
