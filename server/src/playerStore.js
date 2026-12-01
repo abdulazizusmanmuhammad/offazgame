@@ -681,4 +681,13 @@ export class PlayerStore {
         points: global.points,
       },
       favouriteGameId: favourite?.gameId ?? null,
-      recentMatches: this.
+      recentMatches: this.getRecentMatches(playerId),
+      gameStats,
+      friendship,
+    };
+  }
+}
+
+export function defaultDatabasePath() {
+  return resolve("./data/offazgame.sqlite");
+}

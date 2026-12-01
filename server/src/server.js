@@ -6,7 +6,7 @@ import { readConfig } from "./config.js";
 import { AccountError, PlayerStore } from "./playerStore.js";
 import { RoomError, RoomManager } from "./roomManager.js";
 
-const INVITABLE_GAME_IDS = new Set(["tic-tac-toe", "connect-4"]);
+const INVITABLE_GAME_IDS = new Set(["tic-tac-toe", "connect-4", "ludo"]);
 
 function acknowledge(ack, response) {
   if (typeof ack === "function") ack(response);
@@ -94,6 +94,7 @@ export function createMultiplayerServer({ config = readConfig(), playerStore, ro
   const checkAuthRateLimit = createAuthRateLimiter();
   const onlineAccounts = new Map();
   const pendingGameInvitations = new Map();
+  const ludoMatchmakingQueue = new Map();
   const invitationLifetimeMs = 5 * 60_000;
 
   const presenceFor = (playerId) => {
@@ -228,6 +229,7 @@ export function createMultiplayerServer({ config = readConfig(), playerStore, ro
         playerName: account?.username ?? payload?.playerName,
         gameId: payload?.gameId,
         accountId: account?.id ?? null,
+        avatarUrl: account?.avatarUrl ?? null,
       });
       await currentSocket.join(result.room.code);
       rooms.notifyRoomUpdated(result.room.code);
@@ -240,6 +242,7 @@ export function createMultiplayerServer({ config = readConfig(), playerStore, ro
         roomCode: payload?.roomCode,
         playerName: account?.username ?? payload?.playerName,
         accountId: account?.id ?? null,
+        avatarUrl: account?.avatarUrl ?? null,
       });
       await currentSocket.join(result.room.code);
       rooms.notifyRoomUpdated(result.room.code);
@@ -267,6 +270,69 @@ export function createMultiplayerServer({ config = readConfig(), playerStore, ro
 
     registerRequest(socket, "game:rematch", (payload, currentSocket) => ({
       room: rooms.requestGameRematch(currentSocket.id, payload),
+    }));
+
+    registerRequest(socket, "game:surrender", (payload, currentSocket) => ({
+      room: rooms.surrenderLudo(currentSocket.id, payload),
+    }));
+
+    registerRequest(socket, "ludo:matchmaking:join", async (payload, currentSocket) => {
+      const account = authenticatedAccountFor(currentSocket, payload);
+      const playerName = account?.username ?? payload?.playerName;
+      const waitingPlayers = [...ludoMatchmakingQueue.values()]
+        .filter((candidate) => candidate.socketId !== currentSocket.id
+          && candidate.accountId !== (account?.id ?? null)
+          && io.sockets.sockets.has(candidate.socketId));
+      if (!waitingPlayers.length) {
+        ludoMatchmakingQueue.set(currentSocket.id, {
+          socketId: currentSocket.id,
+          accountId: account?.id ?? null,
+          playerName,
+          avatarUrl: account?.avatarUrl ?? null,
+        });
+        return { queued: true };
+      }
+
+      const queued = waitingPlayers[0];
+      ludoMatchmakingQueue.delete(queued.socketId);
+      const waitingSocket = io.sockets.sockets.get(queued.socketId);
+      if (!waitingSocket) throw new RoomError("MATCH_NOT_FOUND", "That player left the queue. Try again.");
+      let created;
+      try {
+        created = rooms.createRoom(queued.socketId, {
+          playerName: queued.playerName,
+          gameId: "ludo",
+          accountId: queued.accountId,
+          avatarUrl: queued.avatarUrl,
+        });
+        const joined = rooms.joinRoom(currentSocket.id, {
+          roomCode: created.room.code,
+          playerName,
+          accountId: account?.id ?? null,
+          avatarUrl: account?.avatarUrl ?? null,
+        });
+        await Promise.all([waitingSocket.join(created.room.code), currentSocket.join(created.room.code)]);
+        const room = rooms.startRoom(waitingSocket.id, created.room.code);
+        waitingSocket.emit("ludo:matchmaking:found", { room, session: created.session });
+        rooms.notifyRoomUpdated(created.room.code);
+        return { queued: false, room, session: joined.session };
+      } catch (error) {
+        if (created) {
+          rooms.leaveRoom(queued.socketId);
+          await waitingSocket.leave(created.room.code);
+        }
+        ludoMatchmakingQueue.set(currentSocket.id, {
+          socketId: currentSocket.id,
+          accountId: account?.id ?? null,
+          playerName,
+          avatarUrl: account?.avatarUrl ?? null,
+        });
+        throw error;
+      }
+    });
+
+    registerRequest(socket, "ludo:matchmaking:cancel", () => ({
+      cancelled: ludoMatchmakingQueue.delete(socket.id),
     }));
 
     registerRequest(socket, "room:leave", async (_payload, currentSocket) => {
@@ -410,7 +476,7 @@ export function createMultiplayerServer({ config = readConfig(), playerStore, ro
         throw new RoomError("GAME_ALREADY_STARTED", "Friends can join while the room is waiting to start.");
       }
       if (!INVITABLE_GAME_IDS.has(room.gameId)) {
-        throw new RoomError("GAME_NOT_SUPPORTED", "Friend invitations are available for Tic Tac Toe and Connect 4 right now.");
+        throw new RoomError("GAME_NOT_SUPPORTED", "Friend invitations are not available for this game right now.");
       }
       if (room.playerCount >= room.maxPlayers) {
         throw new RoomError("ROOM_FULL", "This room is full already.");
@@ -481,6 +547,7 @@ export function createMultiplayerServer({ config = readConfig(), playerStore, ro
         roomCode: invitation.roomCode,
         playerName: account.username,
         accountId: account.id,
+        avatarUrl: account.avatarUrl ?? null,
       });
       await currentSocket.join(result.room.code);
       rooms.notifyRoomUpdated(result.room.code);
@@ -501,6 +568,7 @@ export function createMultiplayerServer({ config = readConfig(), playerStore, ro
     });
 
     socket.on("disconnect", () => {
+      ludoMatchmakingQueue.delete(socket.id);
       detachAccount(socket);
       rooms.disconnect(socket.id);
     });
