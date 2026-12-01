@@ -8,6 +8,10 @@ import {
 } from "node:crypto";
 import { gameCatalog } from "./gameCatalog.js";
 import {
+  addChessRematchVote, applyChessMove, claimChessDraw, createChessState,
+  finishChessByTimeout, normalizeChessTimeControl, offerChessDraw, refreshChessState, resignChess, respondChessDraw,
+} from "./chess.js";
+import {
   addConnectFourRematchVote,
   applyConnectFourMove,
   createConnectFourState,
@@ -114,7 +118,7 @@ export class RoomManager extends EventEmitter {
     this.socketMembership = new Map();
   }
 
-  createRoom(socketId, { playerName, gameId, accountId = null, avatarUrl = null, customization = {} } = {}) {
+  createRoom(socketId, { playerName, gameId, accountId = null, avatarUrl = null, customization = {}, chessTimeControl = "blitz-5", chessIncrementMs = 0 } = {}) {
     this.assertSocketIsAvailable(socketId);
     const name = normalizePlayerName(playerName);
     const game = typeof gameId === "string" && Object.hasOwn(gameCatalog, gameId)
@@ -136,6 +140,14 @@ export class RoomManager extends EventEmitter {
       throw new RoomError("ROOM_CODE_UNAVAILABLE", "Could not generate a room code. Try again.");
     }
 
+    let chessControl = null;
+    if (gameId === "chess") {
+      try {
+        chessControl = normalizeChessTimeControl(chessTimeControl, chessIncrementMs);
+      } catch (error) {
+        throw new RoomError("INVALID_CHESS_TIME_CONTROL", error.message);
+      }
+    }
     const { player, resumeToken } = this.createPlayer(name, socketId, accountId, avatarUrl, customization);
     const room = {
       code,
@@ -149,6 +161,7 @@ export class RoomManager extends EventEmitter {
       createdAt: this.now(),
       startedAt: null,
       game: null,
+      chessOptions: chessControl ? { timeControl: chessControl.id, incrementMs: chessControl.incrementMs } : null,
     };
 
     this.rooms.set(code, room);
@@ -269,10 +282,79 @@ export class RoomManager extends EventEmitter {
     } else if (room.gameId === "8-ball-pool") {
       room.game = createEightBallPoolState(connectedPlayers, { startedAt: room.startedAt });
     }
+    if (room.gameId === "chess") {
+      room.game = createChessState(connectedPlayers, { ...room.chessOptions, now: this.now() });
+      this.scheduleChessClock(room);
+    }
     const view = this.serializeRoom(room);
     this.notifyRoomUpdated(code);
     this.emit("gameStarted", { roomCode: code, room: view });
     return view;
+  }
+
+  moveChess(socketId, payload = {}) {
+    const code = normalizeRoomCode(payload.roomCode, this.codeLength);
+    const membership = this.socketMembership.get(socketId);
+    if (!membership || membership.roomCode !== code) throw new RoomError("NOT_IN_ROOM", "Join this room before playing chess.");
+    const room = this.rooms.get(code);
+    if (!room) throw new RoomError("ROOM_NOT_FOUND", "Room not found or expired.");
+    if (room.gameId !== "chess" || !room.game || room.status !== "started") throw new RoomError("GAME_NOT_SUPPORTED", "Chess moves are not available in this room.");
+
+    const now = this.now();
+    if (refreshChessState(room.game, now).clock.remainingMs[room.game.turn] <= 0) {
+      room.game = finishChessByTimeout(room.game, now);
+      this.clearChessClock(room);
+      this.recordCompletedMatch(room, room.game);
+      this.notifyRoomUpdated(code);
+      return this.serializeRoom(room);
+    }
+
+    let result;
+    if (payload.action === "move") result = applyChessMove(room.game, membership.playerId, payload, { now: this.now });
+    else if (payload.action === "offer-draw") result = offerChessDraw(room.game, membership.playerId);
+    else if (payload.action === "accept-draw") result = respondChessDraw(room.game, membership.playerId, true, this.now());
+    else if (payload.action === "decline-draw") result = respondChessDraw(room.game, membership.playerId, false, this.now());
+    else if (payload.action === "claim-draw") result = claimChessDraw(room.game, membership.playerId, this.now());
+    else if (payload.action === "resign") result = resignChess(room.game, membership.playerId, this.now());
+    else throw new RoomError("INVALID_ACTION", "Choose a valid chess action.");
+    if (!result.ok) throw new RoomError(result.code, result.message);
+
+    room.game = result.game;
+    if (["won", "draw"].includes(room.game.status)) {
+      this.clearChessClock(room);
+      this.recordCompletedMatch(room, room.game);
+    } else if (room.game.clock.turnStartedAt !== null) {
+      this.scheduleChessClock(room);
+    }
+    const view = this.serializeRoom(room);
+    this.notifyRoomUpdated(code);
+    return view;
+  }
+
+  clearChessClock(room) {
+    if (room.chessClockTimer) this.cancelTimeout(room.chessClockTimer);
+    room.chessClockTimer = null;
+    room.chessClockGeneration = (room.chessClockGeneration ?? 0) + 1;
+  }
+
+  scheduleChessClock(room) {
+    this.clearChessClock(room);
+    if (room.gameId !== "chess" || room.game?.status !== "playing") return;
+    const generation = room.chessClockGeneration;
+    const remaining = room.game.clock.remainingMs[room.game.turn];
+    const elapsed = Math.max(0, this.now() - room.game.clock.turnStartedAt);
+    room.chessClockTimer = this.scheduleTimeout(() => {
+      if (room.chessClockGeneration !== generation || room.game?.status !== "playing") return;
+      room.game = finishChessByTimeout(room.game, this.now());
+      if (room.game.status === "playing") {
+        this.scheduleChessClock(room);
+      } else {
+        room.chessClockTimer = null;
+        this.recordCompletedMatch(room, room.game);
+      }
+      this.notifyRoomUpdated(room.code);
+    }, Math.max(0, remaining - elapsed));
+    room.chessClockTimer?.unref?.();
   }
 
   moveTicTacToe(socketId, { roomCode, index } = {}) {
@@ -330,6 +412,7 @@ export class RoomManager extends EventEmitter {
 
     const room = this.rooms.get(code);
     if (!room) throw new RoomError("ROOM_NOT_FOUND", "Room not found or expired.");
+    if (room.gameId === "chess") return this.moveChess(socketId, payload);
     if (room.gameId === "tic-tac-toe") return this.moveTicTacToe(socketId, payload);
     if (room.gameId === "connect-4") return this.moveConnectFour(socketId, payload);
     if (room.gameId === "ludo") {
@@ -540,6 +623,15 @@ export class RoomManager extends EventEmitter {
 
     const room = this.rooms.get(code);
     if (!room) throw new RoomError("ROOM_NOT_FOUND", "Room not found or expired.");
+    if (room.gameId === "chess") {
+      const result = addChessRematchVote(room.game, membership.playerId);
+      if (!result.ok) throw new RoomError(result.code, result.message);
+      room.game = result.game;
+      this.startRematchIfReady(room);
+      const view = this.serializeRoom(room);
+      this.notifyRoomUpdated(code);
+      return view;
+    }
     if (room.gameId === "tic-tac-toe") return this.requestTicTacToeRematch(socketId, payload);
     if (room.gameId === "connect-4") return this.requestConnectFourRematch(socketId, payload);
     if (room.gameId === "ludo") {
@@ -584,6 +676,7 @@ export class RoomManager extends EventEmitter {
     const room = this.rooms.get(code);
     if (!room) throw new RoomError("ROOM_NOT_FOUND", "Room not found or expired.");
     if (room.gameId === "ludo") return this.surrenderLudo(socketId, { roomCode: code });
+    if (room.gameId === "chess") return this.moveChess(socketId, { roomCode: code, action: "resign" });
     if (room.gameId === "snake-and-ladders") {
       if (!room.game || room.status !== "started") {
         throw new RoomError("GAME_NOT_SUPPORTED", "Surrender is not available for this game.");
@@ -785,7 +878,9 @@ export class RoomManager extends EventEmitter {
   }
 
   serializeRoom(room) {
-    const game = room.gameId === "8-ball-pool" && room.game?.phase === "animating"
+    const game = room.gameId === "chess" && room.game
+      ? refreshChessState(room.game, this.now())
+      : room.gameId === "8-ball-pool" && room.game?.phase === "animating"
       ? { ...room.game, animationRemainingMs: Math.max(0, room.game.animationEndsAt - this.now()) }
       : room.gameId === "snake-and-ladders" && room.game?.phase === "animating"
         ? { ...room.game, animationRemainingMs: Math.max(0, room.game.animationEndsAt - this.now()) }
@@ -830,6 +925,8 @@ export class RoomManager extends EventEmitter {
     if (player.socketId) this.socketMembership.delete(player.socketId);
     room.players.delete(playerId);
 
+    this.clearChessClock(room);
+
     if (room.poolShotTimer) {
       this.cancelTimeout(room.poolShotTimer);
       room.poolShotTimer = null;
@@ -872,6 +969,7 @@ export class RoomManager extends EventEmitter {
     if (!game || !game.rematchVotes.length) return false;
 
     const gamePlayers = game.players.map(({ playerId }) => room.players.get(playerId));
+    if (gamePlayers.some((player) => !player)) return false;
     if (
       gamePlayers.some((player) => !player?.connected)
       || !game.players.every(({ playerId }) => game.rematchVotes.includes(playerId))
@@ -879,7 +977,11 @@ export class RoomManager extends EventEmitter {
       return false;
     }
 
-    if (room.gameId === "tic-tac-toe") {
+    if (room.gameId === "chess") {
+      room.game = createChessState([gamePlayers[1], gamePlayers[0]], { ...room.chessOptions, now: this.now() });
+      room.startedAt = this.now();
+      this.scheduleChessClock(room);
+    } else if (room.gameId === "tic-tac-toe") {
       room.game = createTicTacToeState(gamePlayers);
     } else if (room.gameId === "connect-4") {
       room.game = createConnectFourState(gamePlayers, game.scores);

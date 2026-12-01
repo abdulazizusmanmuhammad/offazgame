@@ -9,6 +9,7 @@ import ConnectFour from "./ConnectFour.jsx";
 import Ludo from "./Ludo.jsx";
 import SnakesAndLadders from "./SnakesAndLadders.jsx";
 import EightBallPool from "./EightBallPool.jsx";
+import ChessGame from "./ChessGame.jsx";
 import LoadingIndicator from "./LoadingIndicator.jsx";
 import AccountPanel, { PlayerAvatar } from "./AccountPanel.jsx";
 import Leaderboard from "./Leaderboard.jsx";
@@ -40,6 +41,7 @@ const playableGameIds = new Set([
   "snake-and-ladders",
   "connect-4",
   "8-ball-pool",
+  "chess",
 ]);
 
 const playableGames = games.filter((game) => playableGameIds.has(game.id));
@@ -90,6 +92,8 @@ function App() {
   const [connectFourView, setConnectFourView] = useState("game");
   const [ludoQueueWaiting, setLudoQueueWaiting] = useState(false);
   const [ludoQueueBusy, setLudoQueueBusy] = useState(false);
+  const [chessQueueWaiting, setChessQueueWaiting] = useState(false);
+  const [chessQueueBusy, setChessQueueBusy] = useState(false);
   const [poolQueueWaiting, setPoolQueueWaiting] = useState(false);
   const [poolQueueBusy, setPoolQueueBusy] = useState(false);
   const [snakesQueueWaiting, setSnakesQueueWaiting] = useState(false);
@@ -107,6 +111,8 @@ function App() {
   const [invitationError, setInvitationError] = useState("");
   const [playerName, setPlayerName] = useState(readSavedPlayerName);
   const [selectedGameId, setSelectedGameId] = useState(games[0].id);
+  const [chessTimeControl, setChessTimeControl] = useState("blitz-5");
+  const [chessIncrementMs, setChessIncrementMs] = useState(0);
   const [joinCode, setJoinCode] = useState("");
   const [connectionStatus, setConnectionStatus] = useState("connecting");
   const [roomError, setRoomError] = useState("");
@@ -265,6 +271,17 @@ function App() {
       setActiveSection("multiplayer");
     };
 
+    const onChessMatchFound = ({ room: foundRoom, session: foundSession }) => {
+      if (!foundRoom || !foundSession) return;
+      setChessQueueWaiting(false);
+      setChessQueueBusy(false);
+      try { sessionStorage.setItem(SESSION_STORAGE_KEY, JSON.stringify(foundSession)); } catch { /* The live match continues without saved session storage. */ }
+      sessionRef.current = foundSession;
+      setSession(foundSession);
+      setRoom(foundRoom);
+      setActiveSection("multiplayer");
+    };
+
     const onPoolMatchFound = ({ room: foundRoom, session: foundSession }) => {
       if (!foundRoom || !foundSession) return;
       setPoolQueueWaiting(false);
@@ -305,6 +322,7 @@ function App() {
     socket.on("game:invitation:status", onInvitationStatus);
     socket.on("ludo:matchmaking:found", onLudoMatchFound);
     socket.on("pool:matchmaking:found", onPoolMatchFound);
+    socket.on("chess:matchmaking:found", onChessMatchFound);
     socket.on("snakes:matchmaking:found", onSnakesMatchFound);
     socket.connect();
 
@@ -326,6 +344,7 @@ function App() {
       socket.off("game:invitation:status", onInvitationStatus);
       socket.off("ludo:matchmaking:found", onLudoMatchFound);
       socket.off("pool:matchmaking:found", onPoolMatchFound);
+      socket.off("chess:matchmaking:found", onChessMatchFound);
       socket.off("snakes:matchmaking:found", onSnakesMatchFound);
       socket.disconnect();
     };
@@ -389,7 +408,7 @@ function App() {
   };
 
   const selectGameToPlay = (game) => {
-    if (game.id === "tic-tac-toe" || game.id === "connect-4" || game.id === "ludo" || game.id === "snake-and-ladders" || game.id === "8-ball-pool") {
+    if (playableGameIds.has(game.id)) {
       setSelectedGameId(game.id);
       setSnakesView("game");
       openRoomDialog("create");
@@ -406,7 +425,7 @@ function App() {
     try {
       const eventName = roomDialog === "create" ? "room:create" : "room:join";
       const payload = roomDialog === "create"
-        ? { playerName, gameId: selectedGameId }
+        ? { playerName, gameId: selectedGameId, chessTimeControl, chessIncrementMs }
         : { playerName, roomCode: joinCode };
       const response = await requestRoomEvent(eventName, payload);
       rememberSession(response.session, response.room);
@@ -502,6 +521,24 @@ function App() {
     } catch (error) {
       setRoomError(error.message);
     }
+  };
+
+  const playChessAction = async (action, move = {}) => {
+    if (!room) return;
+    setRoomError("");
+    try {
+      const response = await requestRoomEvent("game:move", { roomCode: room.code, action, ...move });
+      setRoom(response.room);
+    } catch (error) { setRoomError(error.message); }
+  };
+
+  const requestChessRematch = async () => {
+    if (!room) return;
+    setRoomError("");
+    try {
+      const response = await requestRoomEvent("game:rematch", { roomCode: room.code });
+      setRoom(response.room);
+    } catch (error) { setRoomError(error.message); }
   };
 
   const dropConnectFourDisc = async (column) => {
@@ -664,6 +701,30 @@ function App() {
     setActiveSection("games");
   };
 
+  const joinChessMatchmaking = async () => {
+    setRoomError("");
+    setChessQueueBusy(true);
+    try {
+      const response = await requestRoomEvent("chess:matchmaking:join", { playerName: account?.username ?? playerName });
+      if (response.queued) setChessQueueWaiting(true);
+      else {
+        rememberSession(response.session, response.room);
+        setChessQueueWaiting(false);
+      }
+    } catch (error) {
+      setRoomError(error.message);
+      setChessQueueWaiting(false);
+    } finally {
+      setChessQueueBusy(false);
+      setActiveSection("multiplayer");
+    }
+  };
+
+  const cancelChessMatchmaking = async () => {
+    try { await requestRoomEvent("chess:matchmaking:cancel", {}); } catch (error) { setRoomError(error.message); }
+    setChessQueueWaiting(false);
+  };
+
   const joinPoolMatchmaking = async () => {
     setRoomError("");
     setPoolQueueBusy(true);
@@ -789,7 +850,7 @@ function App() {
           <div>
             <p className="welcome">YOUR LOCAL MULTIPLAYER HUB</p>
             <h1>Let's Play Together<span>.</span></h1>
-            <p className="subtitle">Five playable games. One connected gaming hub.</p>
+            <p className="subtitle">Six playable games. One connected gaming hub.</p>
           </div>
           <div className="header-actions">
             {account && (
@@ -830,7 +891,7 @@ function App() {
                 <h2>Explore Games</h2>
                 <p>Choose your next challenge.</p>
               </div>
-              <span>5 PLAYABLE · 5 COMING SOON</span>
+              <span>{playableGames.length} PLAYABLE · {games.length - playableGames.length} COMING SOON</span>
             </div>
 
             <section className="games-grid">
@@ -948,6 +1009,9 @@ function App() {
                         </div>
                       )
                     )}
+                    {room.status === "started" && room.gameId === "chess" && room.game && (
+                      <ChessGame room={room} playerId={session?.playerId} connected={connectionStatus === "connected"} onAction={playChessAction} onRematch={requestChessRematch} />
+                    )}
                     {room.status === "started" && room.gameId === "ludo" && room.game && (
                       <Ludo
                         room={room}
@@ -1045,6 +1109,16 @@ function App() {
                         <Play size={16} /> {ludoQueueBusy ? "Joining queue…" : "Quick Match · Ludo"}
                       </button>
                     )}
+                    {chessQueueWaiting ? (
+                      <div className="ludo-queue-status" role="status">
+                        <LoadingIndicator label="Finding a chess opponent" />
+                        <button type="button" className="leave-room-button" onClick={cancelChessMatchmaking}>Cancel search</button>
+                      </div>
+                    ) : (
+                      <button className="create ludo-queue-button" type="button" onClick={joinChessMatchmaking} disabled={chessQueueBusy || connectionStatus !== "connected"}>
+                        <Play size={16} /> {chessQueueBusy ? "Joining queue…" : "Quick Match · Chess"}
+                      </button>
+                    )}
                     {poolQueueWaiting ? (
                       <div className="ludo-queue-status" role="status">
                         <LoadingIndicator label="Finding a pool opponent" />
@@ -1106,7 +1180,7 @@ function App() {
           <div className="modal" role="dialog" aria-modal="true" aria-labelledby="game-dialog-title" onMouseDown={(event) => event.target === event.currentTarget && setSelectedGame(null)}>
             <div className="modal-content">
               <h2 id="game-dialog-title">{selectedGame.name}</h2>
-              <p>{selectedGame.players} · This game is coming soon. Choose one of the five playable games to start now.</p>
+              <p>{selectedGame.players} · This game is coming soon. Choose one of the six playable games to start now.</p>
               <button type="button" onClick={() => setSelectedGame(null)}>Close</button>
             </div>
           </div>
@@ -1185,6 +1259,19 @@ function App() {
                         <option key={game.id} value={game.id}>{game.name}</option>
                       ))}
                     </select>
+                    {selectedGameId === "chess" && <>
+                      <label htmlFor="chess-time-control">Time control</label>
+                      <select id="chess-time-control" value={chessTimeControl} onChange={(event) => setChessTimeControl(event.target.value)}>
+                        <option value="bullet-1">Bullet · 1 minute</option><option value="bullet-2">Bullet · 2 minutes</option>
+                        <option value="blitz-3">Blitz · 3 minutes</option><option value="blitz-5">Blitz · 5 minutes</option>
+                        <option value="rapid-10">Rapid · 10 minutes</option><option value="rapid-15">Rapid · 15 minutes</option>
+                        <option value="classical-30">Classical · 30 minutes</option>
+                      </select>
+                      <label htmlFor="chess-increment">Increment</label>
+                      <select id="chess-increment" value={chessIncrementMs} onChange={(event) => setChessIncrementMs(Number(event.target.value))}>
+                        <option value={0}>No increment</option><option value={1000}>+1 second</option><option value={2000}>+2 seconds</option><option value={3000}>+3 seconds</option>
+                      </select>
+                    </>}
                   </>
                 ) : (
                   <>

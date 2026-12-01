@@ -509,3 +509,65 @@ test("Connect 4 preserves an in-progress board when a player reconnects", async 
     await harness.close();
   }
 });
+
+
+test("Socket.IO creates chess rooms, applies validated moves, and broadcasts server state", async () => {
+  const harness = await startHarness();
+  try {
+    const host = await harness.connect();
+    const guest = await harness.connect();
+    const created = await request(host, "room:create", {
+      playerName: "White", gameId: "chess", chessTimeControl: "rapid-10", chessIncrementMs: 1000,
+    });
+    assert.equal(created.ok, true);
+    const joined = await request(guest, "room:join", { playerName: "Black", roomCode: created.room.code });
+    assert.equal(joined.ok, true);
+    const started = await request(host, "room:start", { roomCode: created.room.code });
+    assert.equal(started.ok, true);
+    assert.equal(started.room.game.clock.timeControl.id, "rapid-10");
+    assert.equal(started.room.game.clock.incrementMs, 1000);
+
+    const guestUpdate = waitForRoom(guest, (room) => room.game?.moveHistory.length === 1);
+    const moved = await request(host, "game:move", { roomCode: created.room.code, action: "move", from: "e2", to: "e4" });
+    assert.equal(moved.ok, true);
+    assert.equal(moved.room.game.turn, "b");
+    assert.equal((await guestUpdate).game.fen, moved.room.game.fen);
+
+    const outOfTurn = await request(host, "game:move", { roomCode: created.room.code, action: "move", from: "e7", to: "e5" });
+    assert.equal(outOfTurn.ok, false);
+    assert.equal(outOfTurn.error.code, "NOT_YOUR_TURN");
+    await request(host, "room:leave", {});
+    await request(guest, "room:leave", {});
+  } finally {
+    await harness.close();
+  }
+});
+
+
+test("Chess quick matchmaking pairs distinct sockets and supports cancellation", async () => {
+  const harness = await startHarness();
+  try {
+    const first = await harness.connect();
+    const second = await harness.connect();
+    const firstQueued = await request(first, "chess:matchmaking:join", { playerName: "First" });
+    assert.deepEqual(firstQueued, { ok: true, queued: true });
+
+    const matchFound = new Promise((resolve) => first.once("chess:matchmaking:found", resolve));
+    const paired = await request(second, "chess:matchmaking:join", { playerName: "Second" });
+    assert.equal(paired.ok, true);
+    assert.equal(paired.queued, false);
+    assert.equal(paired.room.gameId, "chess");
+    assert.equal(paired.room.game.status, "playing");
+    const firstMatch = await matchFound;
+    assert.equal(firstMatch.room.code, paired.room.code);
+    assert.equal(firstMatch.room.game.fen, paired.room.game.fen);
+
+    const waiting = await harness.connect();
+    assert.deepEqual(await request(waiting, "chess:matchmaking:join", { playerName: "Waiting" }), { ok: true, queued: true });
+    assert.deepEqual(await request(waiting, "chess:matchmaking:cancel", {}), { ok: true, cancelled: true });
+    await request(first, "room:leave", {});
+    await request(second, "room:leave", {});
+  } finally {
+    await harness.close();
+  }
+});
