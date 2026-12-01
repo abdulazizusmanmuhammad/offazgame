@@ -10,6 +10,7 @@ import Ludo from "./Ludo.jsx";
 import SnakesAndLadders from "./SnakesAndLadders.jsx";
 import EightBallPool from "./EightBallPool.jsx";
 import ChessGame from "./ChessGame.jsx";
+import RockPaperScissors from "./RockPaperScissors.jsx";
 import LoadingIndicator from "./LoadingIndicator.jsx";
 import AccountPanel, { PlayerAvatar } from "./AccountPanel.jsx";
 import Leaderboard from "./Leaderboard.jsx";
@@ -41,6 +42,7 @@ const playableGameIds = new Set([
   "snake-and-ladders",
   "connect-4",
   "8-ball-pool",
+  "rock-paper-scissors",
   "chess",
 ]);
 
@@ -94,6 +96,8 @@ function App() {
   const [ludoQueueBusy, setLudoQueueBusy] = useState(false);
   const [chessQueueWaiting, setChessQueueWaiting] = useState(false);
   const [chessQueueBusy, setChessQueueBusy] = useState(false);
+  const [rpsQueueWaiting, setRpsQueueWaiting] = useState(false);
+  const [rpsQueueBusy, setRpsQueueBusy] = useState(false);
   const [poolQueueWaiting, setPoolQueueWaiting] = useState(false);
   const [poolQueueBusy, setPoolQueueBusy] = useState(false);
   const [snakesQueueWaiting, setSnakesQueueWaiting] = useState(false);
@@ -113,6 +117,7 @@ function App() {
   const [selectedGameId, setSelectedGameId] = useState(games[0].id);
   const [chessTimeControl, setChessTimeControl] = useState("blitz-5");
   const [chessIncrementMs, setChessIncrementMs] = useState(0);
+  const [rpsBestOf, setRpsBestOf] = useState(3);
   const [joinCode, setJoinCode] = useState("");
   const [connectionStatus, setConnectionStatus] = useState("connecting");
   const [roomError, setRoomError] = useState("");
@@ -282,6 +287,17 @@ function App() {
       setActiveSection("multiplayer");
     };
 
+    const onRpsMatchFound = ({ room: foundRoom, session: foundSession }) => {
+      if (!foundRoom || !foundSession) return;
+      setRpsQueueWaiting(false);
+      setRpsQueueBusy(false);
+      try { sessionStorage.setItem(SESSION_STORAGE_KEY, JSON.stringify(foundSession)); } catch { /* The live match continues without saved session storage. */ }
+      sessionRef.current = foundSession;
+      setSession(foundSession);
+      setRoom(foundRoom);
+      setActiveSection("multiplayer");
+    };
+
     const onPoolMatchFound = ({ room: foundRoom, session: foundSession }) => {
       if (!foundRoom || !foundSession) return;
       setPoolQueueWaiting(false);
@@ -322,6 +338,7 @@ function App() {
     socket.on("game:invitation:status", onInvitationStatus);
     socket.on("ludo:matchmaking:found", onLudoMatchFound);
     socket.on("pool:matchmaking:found", onPoolMatchFound);
+    socket.on("rps:matchmaking:found", onRpsMatchFound);
     socket.on("chess:matchmaking:found", onChessMatchFound);
     socket.on("snakes:matchmaking:found", onSnakesMatchFound);
     socket.connect();
@@ -344,6 +361,7 @@ function App() {
       socket.off("game:invitation:status", onInvitationStatus);
       socket.off("ludo:matchmaking:found", onLudoMatchFound);
       socket.off("pool:matchmaking:found", onPoolMatchFound);
+      socket.off("rps:matchmaking:found", onRpsMatchFound);
       socket.off("chess:matchmaking:found", onChessMatchFound);
       socket.off("snakes:matchmaking:found", onSnakesMatchFound);
       socket.disconnect();
@@ -425,7 +443,7 @@ function App() {
     try {
       const eventName = roomDialog === "create" ? "room:create" : "room:join";
       const payload = roomDialog === "create"
-        ? { playerName, gameId: selectedGameId, chessTimeControl, chessIncrementMs }
+        ? { playerName, gameId: selectedGameId, chessTimeControl, chessIncrementMs, rpsBestOf }
         : { playerName, roomCode: joinCode };
       const response = await requestRoomEvent(eventName, payload);
       rememberSession(response.session, response.room);
@@ -523,11 +541,29 @@ function App() {
     }
   };
 
+  const playRpsAction = async (action, move = {}) => {
+    if (!room) return;
+    setRoomError("");
+    try {
+      const response = await requestRoomEvent("game:move", { roomCode: room.code, action, ...move });
+      setRoom(response.room);
+    } catch (error) { setRoomError(error.message); }
+  };
+
   const playChessAction = async (action, move = {}) => {
     if (!room) return;
     setRoomError("");
     try {
       const response = await requestRoomEvent("game:move", { roomCode: room.code, action, ...move });
+      setRoom(response.room);
+    } catch (error) { setRoomError(error.message); }
+  };
+
+  const requestRpsRematch = async () => {
+    if (!room) return;
+    setRoomError("");
+    try {
+      const response = await requestRoomEvent("game:rematch", { roomCode: room.code });
       setRoom(response.room);
     } catch (error) { setRoomError(error.message); }
   };
@@ -723,6 +759,22 @@ function App() {
   const cancelChessMatchmaking = async () => {
     try { await requestRoomEvent("chess:matchmaking:cancel", {}); } catch (error) { setRoomError(error.message); }
     setChessQueueWaiting(false);
+  };
+
+  const joinRpsMatchmaking = async () => {
+    setRoomError("");
+    setRpsQueueBusy(true);
+    try {
+      const response = await requestRoomEvent("rps:matchmaking:join", { playerName: account?.username ?? playerName });
+      if (response.queued) setRpsQueueWaiting(true);
+      else { rememberSession(response.session, response.room); setRpsQueueWaiting(false); }
+    } catch (error) { setRoomError(error.message); setRpsQueueWaiting(false); }
+    finally { setRpsQueueBusy(false); setActiveSection("multiplayer"); }
+  };
+
+  const cancelRpsMatchmaking = async () => {
+    try { await requestRoomEvent("rps:matchmaking:cancel", {}); } catch (error) { setRoomError(error.message); }
+    setRpsQueueWaiting(false);
   };
 
   const joinPoolMatchmaking = async () => {
@@ -1009,6 +1061,9 @@ function App() {
                         </div>
                       )
                     )}
+                    {room.status === "started" && room.gameId === "rock-paper-scissors" && room.game && (
+                      <RockPaperScissors room={room} playerId={session?.playerId} connected={connectionStatus === "connected"} onAction={playRpsAction} onRematch={requestRpsRematch} />
+                    )}
                     {room.status === "started" && room.gameId === "chess" && room.game && (
                       <ChessGame room={room} playerId={session?.playerId} connected={connectionStatus === "connected"} onAction={playChessAction} onRematch={requestChessRematch} />
                     )}
@@ -1117,6 +1172,16 @@ function App() {
                     ) : (
                       <button className="create ludo-queue-button" type="button" onClick={joinChessMatchmaking} disabled={chessQueueBusy || connectionStatus !== "connected"}>
                         <Play size={16} /> {chessQueueBusy ? "Joining queue…" : "Quick Match · Chess"}
+                      </button>
+                    )}
+                    {rpsQueueWaiting ? (
+                      <div className="ludo-queue-status" role="status">
+                        <LoadingIndicator label="Finding a Rock Paper Scissors opponent" />
+                        <button type="button" className="leave-room-button" onClick={cancelRpsMatchmaking}>Cancel search</button>
+                      </div>
+                    ) : (
+                      <button className="create ludo-queue-button" type="button" onClick={joinRpsMatchmaking} disabled={rpsQueueBusy || connectionStatus !== "connected"}>
+                        <Play size={16} /> {rpsQueueBusy ? "Joining queue…" : "Quick Match · Rock Paper Scissors"}
                       </button>
                     )}
                     {poolQueueWaiting ? (
@@ -1259,6 +1324,12 @@ function App() {
                         <option key={game.id} value={game.id}>{game.name}</option>
                       ))}
                     </select>
+                    {selectedGameId === "rock-paper-scissors" && <>
+                      <label htmlFor="rps-format">Match format</label>
+                      <select id="rps-format" value={rpsBestOf} onChange={(event) => setRpsBestOf(Number(event.target.value))}>
+                        {[1, 3, 5, 7, 9].map((format) => <option key={format} value={format}>Best of {format}</option>)}
+                      </select>
+                    </>}
                     {selectedGameId === "chess" && <>
                       <label htmlFor="chess-time-control">Time control</label>
                       <select id="chess-time-control" value={chessTimeControl} onChange={(event) => setChessTimeControl(event.target.value)}>

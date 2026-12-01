@@ -198,3 +198,15 @@ test("accounts are case-insensitive, password protected, and ranking data persis
     rmSync(directory, { recursive: true, force: true });
   }
 });
+
+
+test("persists RPS best-of format and round choices in match history", () => {
+  const store = new PlayerStore(":memory:");
+  try {
+    const alice = account(store, "RpsHistoryAlice");
+    const bob = account(store, "RpsHistoryBob");
+    const details = { bestOf: 3, rounds: [{ round: 1, outcome: "win", choices: { [alice.id]: "rock", [bob.id]: "scissors" } }] };
+    store.recordCompletedMatch({ matchId: "rps-history", gameId: "rock-paper-scissors", finishedAt: Date.now(), status: "won", details, participants: [{ playerId: alice.id, outcome: "win" }, { playerId: bob.id, outcome: "loss" }] });
+    assert.deepEqual(store.getRecentMatches(alice.id)[0].details, details);
+  } finally { store.close(); }
+});

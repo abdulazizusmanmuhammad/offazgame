@@ -7,6 +7,8 @@ import {
   timingSafeEqual,
 } from "node:crypto";
 import { gameCatalog } from "./gameCatalog.js";
+import { addCheckersRematchVote, applyCheckersMove, createCheckersState, finishCheckersByTimeout, offerCheckersDraw, refreshCheckersState, resignCheckers, respondCheckersDraw } from "./checkers.js";
+import { addRpsRematchVote, createRockPaperScissorsState, markRpsPlayerReady, normalizeRpsBestOf, serializeRockPaperScissorsState, startNextRpsRound, startRpsChoosing, submitRpsChoice } from "./rockPaperScissors.js";
 import {
   addChessRematchVote, applyChessMove, claimChessDraw, createChessState,
   finishChessByTimeout, normalizeChessTimeControl, offerChessDraw, refreshChessState, resignChess, respondChessDraw,
@@ -118,7 +120,7 @@ export class RoomManager extends EventEmitter {
     this.socketMembership = new Map();
   }
 
-  createRoom(socketId, { playerName, gameId, accountId = null, avatarUrl = null, customization = {}, chessTimeControl = "blitz-5", chessIncrementMs = 0 } = {}) {
+  createRoom(socketId, { playerName, gameId, accountId = null, avatarUrl = null, customization = {}, chessTimeControl = "blitz-5", chessIncrementMs = 0, rpsBestOf = 3 } = {}) {
     this.assertSocketIsAvailable(socketId);
     const name = normalizePlayerName(playerName);
     const game = typeof gameId === "string" && Object.hasOwn(gameCatalog, gameId)
@@ -148,6 +150,11 @@ export class RoomManager extends EventEmitter {
         throw new RoomError("INVALID_CHESS_TIME_CONTROL", error.message);
       }
     }
+    let rpsFormat = null;
+    if (gameId === "rock-paper-scissors") {
+      try { rpsFormat = normalizeRpsBestOf(rpsBestOf); }
+      catch (error) { throw new RoomError("INVALID_RPS_FORMAT", error.message); }
+    }
     const { player, resumeToken } = this.createPlayer(name, socketId, accountId, avatarUrl, customization);
     const room = {
       code,
@@ -162,6 +169,7 @@ export class RoomManager extends EventEmitter {
       startedAt: null,
       game: null,
       chessOptions: chessControl ? { timeControl: chessControl.id, incrementMs: chessControl.incrementMs } : null,
+      rpsOptions: rpsFormat ? { bestOf: rpsFormat } : null,
     };
 
     this.rooms.set(code, room);
@@ -282,9 +290,16 @@ export class RoomManager extends EventEmitter {
     } else if (room.gameId === "8-ball-pool") {
       room.game = createEightBallPoolState(connectedPlayers, { startedAt: room.startedAt });
     }
+    if (room.gameId === "checkers") {
+      room.game = createCheckersState(connectedPlayers, { now: this.now() });
+      this.scheduleCheckersClock(room);
+    }
     if (room.gameId === "chess") {
       room.game = createChessState(connectedPlayers, { ...room.chessOptions, now: this.now() });
       this.scheduleChessClock(room);
+    }
+    if (room.gameId === "rock-paper-scissors") {
+      room.game = createRockPaperScissorsState(connectedPlayers, { ...room.rpsOptions, now: this.now() });
     }
     const view = this.serializeRoom(room);
     this.notifyRoomUpdated(code);
@@ -357,6 +372,125 @@ export class RoomManager extends EventEmitter {
     room.chessClockTimer?.unref?.();
   }
 
+  moveRockPaperScissors(socketId, payload = {}) {
+    const code = normalizeRoomCode(payload.roomCode, this.codeLength);
+    const membership = this.socketMembership.get(socketId);
+    if (!membership || membership.roomCode !== code) throw new RoomError("NOT_IN_ROOM", "Join this room before playing.");
+    const room = this.rooms.get(code);
+    if (!room) throw new RoomError("ROOM_NOT_FOUND", "Room not found or expired.");
+    if (room.gameId !== "rock-paper-scissors" || !room.game || room.status !== "started") throw new RoomError("GAME_NOT_SUPPORTED", "Rock Paper Scissors is not active in this room.");
+    const now = this.now();
+    const result = payload.action === "ready"
+      ? markRpsPlayerReady(room.game, membership.playerId, now)
+      : payload.action === "choose"
+        ? submitRpsChoice(room.game, membership.playerId, payload.choice, now)
+        : { ok: false, code: "INVALID_ACTION", message: "Choose ready or submit a move." };
+    if (!result.ok) throw new RoomError(result.code, result.message);
+    room.game = result.game;
+    if (room.game.phase === "countdown" || room.game.phase === "reveal") this.scheduleRpsTransition(room);
+    if (room.game.status === "won" || room.game.status === "draw") {
+      this.clearRpsTimer(room);
+      this.recordCompletedMatch(room, room.game);
+    }
+    const view = this.serializeRoom(room);
+    this.notifyRoomUpdated(code);
+    return view;
+  }
+
+  clearRpsTimer(room) {
+    if (room.rpsTimer) this.cancelTimeout(room.rpsTimer);
+    room.rpsTimer = null;
+    room.rpsTimerGeneration = (room.rpsTimerGeneration ?? 0) + 1;
+  }
+
+  scheduleRpsTransition(room) {
+    this.clearRpsTimer(room);
+    const { phase, countdownEndsAt, revealEndsAt } = room.game;
+    if (room.gameId !== "rock-paper-scissors" || room.game.status !== "playing" || !["countdown", "reveal"].includes(phase)) return;
+    const generation = room.rpsTimerGeneration;
+    const deadline = phase === "countdown" ? countdownEndsAt : revealEndsAt;
+    room.rpsTimer = this.scheduleTimeout(() => {
+      if (room.rpsTimerGeneration !== generation || room.game?.status !== "playing") return;
+      room.rpsTimer = null;
+      const next = phase === "countdown"
+        ? startRpsChoosing(room.game, this.now())
+        : startNextRpsRound(room.game, this.now());
+      if (next === room.game) {
+        this.scheduleRpsTransition(room);
+        return;
+      }
+      room.game = next;
+      if (next.phase === "countdown" || next.phase === "reveal") this.scheduleRpsTransition(room);
+      this.notifyRoomUpdated(room.code);
+    }, Math.max(0, deadline - this.now()));
+    room.rpsTimer?.unref?.();
+  }
+
+  moveCheckers(socketId, payload = {}) {
+    const code = normalizeRoomCode(payload.roomCode, this.codeLength);
+    const membership = this.socketMembership.get(socketId);
+    if (!membership || membership.roomCode !== code) throw new RoomError("NOT_IN_ROOM", "Join this room before playing checkers.");
+    const room = this.rooms.get(code);
+    if (!room) throw new RoomError("ROOM_NOT_FOUND", "Room not found or expired.");
+    if (room.gameId !== "checkers" || !room.game || room.status !== "started") throw new RoomError("GAME_NOT_SUPPORTED", "Checkers moves are not available in this room.");
+
+    const now = this.now();
+    const remaining = refreshCheckersState(room.game, now).clock.remainingMs[room.game.turn];
+    if (remaining <= 0) {
+      room.game = finishCheckersByTimeout(room.game, now);
+      this.clearCheckersClock(room);
+      this.recordCompletedMatch(room, room.game);
+      this.notifyRoomUpdated(code);
+      return this.serializeRoom(room);
+    }
+
+    let result;
+    if (payload.action === "move") result = applyCheckersMove(room.game, membership.playerId, payload, { now: this.now });
+    else if (payload.action === "offer-draw") result = offerCheckersDraw(room.game, membership.playerId);
+    else if (payload.action === "accept-draw") result = respondCheckersDraw(room.game, membership.playerId, true, now);
+    else if (payload.action === "decline-draw") result = respondCheckersDraw(room.game, membership.playerId, false, now);
+    else if (payload.action === "resign") result = resignCheckers(room.game, membership.playerId, now);
+    else throw new RoomError("INVALID_ACTION", "Choose a valid checkers action.");
+    if (!result.ok) throw new RoomError(result.code, result.message);
+
+    room.game = result.game;
+    if (["won", "draw"].includes(room.game.status)) {
+      this.clearCheckersClock(room);
+      this.recordCompletedMatch(room, room.game);
+    } else {
+      this.scheduleCheckersClock(room);
+    }
+    const view = this.serializeRoom(room);
+    this.notifyRoomUpdated(code);
+    return view;
+  }
+
+  clearCheckersClock(room) {
+    if (room.checkersClockTimer) this.cancelTimeout(room.checkersClockTimer);
+    room.checkersClockTimer = null;
+    room.checkersClockGeneration = (room.checkersClockGeneration ?? 0) + 1;
+  }
+
+  scheduleCheckersClock(room) {
+    this.clearCheckersClock(room);
+    if (room.gameId !== "checkers" || room.game?.status !== "playing") return;
+    const generation = room.checkersClockGeneration;
+    const remaining = room.game.clock.remainingMs[room.game.turn];
+    const elapsed = Math.max(0, this.now() - room.game.clock.turnStartedAt);
+    room.checkersClockTimer = this.scheduleTimeout(() => {
+      if (room.checkersClockGeneration !== generation || room.game?.status !== "playing") return;
+      room.game = finishCheckersByTimeout(room.game, this.now());
+      if (room.game.status === "playing") {
+        this.scheduleCheckersClock(room);
+      } else {
+        room.checkersClockTimer = null;
+        this.recordCompletedMatch(room, room.game);
+      }
+      this.notifyRoomUpdated(room.code);
+    }, Math.max(0, remaining - elapsed));
+    room.checkersClockTimer?.unref?.();
+  }
+
   moveTicTacToe(socketId, { roomCode, index } = {}) {
     const code = normalizeRoomCode(roomCode, this.codeLength);
     const membership = this.socketMembership.get(socketId);
@@ -413,6 +547,8 @@ export class RoomManager extends EventEmitter {
     const room = this.rooms.get(code);
     if (!room) throw new RoomError("ROOM_NOT_FOUND", "Room not found or expired.");
     if (room.gameId === "chess") return this.moveChess(socketId, payload);
+    if (room.gameId === "checkers") return this.moveCheckers(socketId, payload);
+    if (room.gameId === "rock-paper-scissors") return this.moveRockPaperScissors(socketId, payload);
     if (room.gameId === "tic-tac-toe") return this.moveTicTacToe(socketId, payload);
     if (room.gameId === "connect-4") return this.moveConnectFour(socketId, payload);
     if (room.gameId === "ludo") {
@@ -623,6 +759,24 @@ export class RoomManager extends EventEmitter {
 
     const room = this.rooms.get(code);
     if (!room) throw new RoomError("ROOM_NOT_FOUND", "Room not found or expired.");
+    if (room.gameId === "checkers") {
+      const result = addCheckersRematchVote(room.game, membership.playerId);
+      if (!result.ok) throw new RoomError(result.code, result.message);
+      room.game = result.game;
+      this.startRematchIfReady(room);
+      const view = this.serializeRoom(room);
+      this.notifyRoomUpdated(code);
+      return view;
+    }
+    if (room.gameId === "rock-paper-scissors") {
+      const result = addRpsRematchVote(room.game, membership.playerId);
+      if (!result.ok) throw new RoomError(result.code, result.message);
+      room.game = result.game;
+      this.startRematchIfReady(room);
+      const view = this.serializeRoom(room);
+      this.notifyRoomUpdated(code);
+      return view;
+    }
     if (room.gameId === "chess") {
       const result = addChessRematchVote(room.game, membership.playerId);
       if (!result.ok) throw new RoomError(result.code, result.message);
@@ -847,6 +1001,16 @@ export class RoomManager extends EventEmitter {
         finishedAt: this.now(),
         status: game.status,
         participants,
+        details: room.gameId === "rock-paper-scissors" ? {
+          bestOf: game.bestOf,
+          scores: Object.fromEntries(game.players.map(({ playerId }) => [room.players.get(playerId).accountId, game.scores[playerId]])),
+          rounds: game.roundHistory.map((round) => ({
+            round: round.round,
+            outcome: round.outcome,
+            winnerPlayerId: round.winnerPlayerId ? room.players.get(round.winnerPlayerId).accountId : null,
+            choices: Object.fromEntries(game.players.map(({ playerId }) => [room.players.get(playerId).accountId, round.choices[playerId]])),
+          })),
+        } : {},
       });
       room.matchRecorded = true;
       this.emit("matchCompleted", {
@@ -878,7 +1042,9 @@ export class RoomManager extends EventEmitter {
   }
 
   serializeRoom(room) {
-    const game = room.gameId === "chess" && room.game
+    const game = room.gameId === "rock-paper-scissors" && room.game
+      ? serializeRockPaperScissorsState(room.game, this.now())
+      : room.gameId === "chess" && room.game
       ? refreshChessState(room.game, this.now())
       : room.gameId === "8-ball-pool" && room.game?.phase === "animating"
       ? { ...room.game, animationRemainingMs: Math.max(0, room.game.animationEndsAt - this.now()) }
@@ -926,6 +1092,8 @@ export class RoomManager extends EventEmitter {
     room.players.delete(playerId);
 
     this.clearChessClock(room);
+    this.clearCheckersClock(room);
+    this.clearRpsTimer(room);
 
     if (room.poolShotTimer) {
       this.cancelTimeout(room.poolShotTimer);
@@ -977,7 +1145,14 @@ export class RoomManager extends EventEmitter {
       return false;
     }
 
-    if (room.gameId === "chess") {
+    if (room.gameId === "checkers") {
+      room.game = createCheckersState([gamePlayers[1], gamePlayers[0]], { now: this.now() });
+      room.startedAt = this.now();
+      this.scheduleCheckersClock(room);
+    } else if (room.gameId === "rock-paper-scissors") {
+      room.game = createRockPaperScissorsState(gamePlayers, { ...room.rpsOptions, now: this.now() });
+      room.startedAt = this.now();
+    } else if (room.gameId === "chess") {
       room.game = createChessState([gamePlayers[1], gamePlayers[0]], { ...room.chessOptions, now: this.now() });
       room.startedAt = this.now();
       this.scheduleChessClock(room);

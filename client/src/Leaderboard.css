@@ -1225,3 +1225,5 @@
   .ranking-mode-switch button { flex: 1; padding: 0 7px; font-size: 9px; }
   .coin-wallet-chip { min-height: 38px; }
 }
+
+.rps-match-detail{color:var(--text-muted);font-size:10px;line-height:1.4;white-space:normal}

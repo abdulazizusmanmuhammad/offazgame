@@ -7,7 +7,7 @@ import { AccountError, PlayerStore } from "./playerStore.js";
 import { RoomError, RoomManager } from "./roomManager.js";
 import { getShopItem } from "./shopCatalog.js";
 
-const INVITABLE_GAME_IDS = new Set(["tic-tac-toe", "connect-4", "ludo", "snake-and-ladders", "8-ball-pool", "chess"]);
+const INVITABLE_GAME_IDS = new Set(["tic-tac-toe", "connect-4", "ludo", "snake-and-ladders", "8-ball-pool", "chess", "rock-paper-scissors", "checkers"]);
 
 function acknowledge(ack, response) {
   if (typeof ack === "function") ack(response);
@@ -98,6 +98,8 @@ export function createMultiplayerServer({ config = readConfig(), playerStore, ro
   const ludoMatchmakingQueue = new Map();
   const poolMatchmakingQueue = new Map();
   const chessMatchmakingQueue = new Map();
+  const rpsMatchmakingQueue = new Map();
+  const checkersMatchmakingQueue = new Map();
   const snakesMatchmakingQueue = new Map();
   const roomEmojiCooldowns = new Map();
   const invitationLifetimeMs = 5 * 60_000;
@@ -239,6 +241,7 @@ export function createMultiplayerServer({ config = readConfig(), playerStore, ro
         customization: account?.customization ?? {},
         chessTimeControl: payload?.chessTimeControl,
         chessIncrementMs: payload?.chessIncrementMs,
+        rpsBestOf: payload?.rpsBestOf,
       });
       await currentSocket.join(result.room.code);
       rooms.notifyRoomUpdated(result.room.code);
@@ -482,6 +485,124 @@ export function createMultiplayerServer({ config = readConfig(), playerStore, ro
 
     registerRequest(socket, "chess:matchmaking:cancel", () => ({
       cancelled: chessMatchmakingQueue.delete(socket.id),
+    }));
+
+    registerRequest(socket, "checkers:matchmaking:join", async (payload, currentSocket) => {
+      const account = authenticatedAccountFor(currentSocket, payload);
+      const playerName = account?.username ?? (typeof payload?.playerName === "string" && payload.playerName.trim()
+        ? payload.playerName.trim()
+        : `Player-${currentSocket.id.slice(0, 5)}`);
+      const waiting = [...checkersMatchmakingQueue.values()].find((candidate) => (
+        candidate.socketId !== currentSocket.id
+        && (!account?.id || candidate.accountId !== account.id)
+        && io.sockets.sockets.has(candidate.socketId)
+      ));
+      if (!waiting) {
+        checkersMatchmakingQueue.set(currentSocket.id, {
+          socketId: currentSocket.id, accountId: account?.id ?? null, playerName,
+          avatarUrl: account?.avatarUrl ?? null, customization: account?.customization ?? {},
+        });
+        return { queued: true };
+      }
+
+      checkersMatchmakingQueue.delete(waiting.socketId);
+      const waitingSocket = io.sockets.sockets.get(waiting.socketId);
+      if (!waitingSocket) throw new RoomError("MATCH_NOT_FOUND", "That player left the queue. Try again.");
+      let created;
+      try {
+        created = rooms.createRoom(waiting.socketId, {
+          playerName: waiting.playerName, gameId: "checkers", accountId: waiting.accountId,
+          avatarUrl: waiting.avatarUrl, customization: waiting.customization,
+        });
+        const joinName = waiting.playerName.toLocaleLowerCase() === playerName.toLocaleLowerCase()
+          ? `Player-${playerName.slice(0, 18)}-${currentSocket.id.slice(0, 4)}`
+          : playerName;
+        const joined = rooms.joinRoom(currentSocket.id, {
+          roomCode: created.room.code, playerName: joinName, accountId: account?.id ?? null,
+          avatarUrl: account?.avatarUrl ?? null, customization: account?.customization ?? {},
+        });
+        await Promise.all([waitingSocket.join(created.room.code), currentSocket.join(created.room.code)]);
+        const room = rooms.startRoom(waitingSocket.id, created.room.code);
+        waitingSocket.emit("checkers:matchmaking:found", { room, session: created.session });
+        rooms.notifyRoomUpdated(created.room.code);
+        return { queued: false, room, session: joined.session };
+      } catch (error) {
+        if (created) {
+          rooms.leaveRoom(waiting.socketId);
+          rooms.leaveRoom(currentSocket.id);
+          await waitingSocket.leave(created.room.code);
+          await currentSocket.leave(created.room.code);
+        }
+        if (waitingSocket.connected) checkersMatchmakingQueue.set(waiting.socketId, waiting);
+        checkersMatchmakingQueue.set(currentSocket.id, {
+          socketId: currentSocket.id, accountId: account?.id ?? null, playerName,
+          avatarUrl: account?.avatarUrl ?? null, customization: account?.customization ?? {},
+        });
+        throw error;
+      }
+    });
+
+    registerRequest(socket, "checkers:matchmaking:cancel", () => ({
+      cancelled: checkersMatchmakingQueue.delete(socket.id),
+    }));
+
+    registerRequest(socket, "rps:matchmaking:join", async (payload, currentSocket) => {
+      const account = authenticatedAccountFor(currentSocket, payload);
+      const playerName = account?.username ?? (typeof payload?.playerName === "string" && payload.playerName.trim()
+        ? payload.playerName.trim()
+        : `Player-${currentSocket.id.slice(0, 5)}`);
+      const waiting = [...rpsMatchmakingQueue.values()].find((candidate) => (
+        candidate.socketId !== currentSocket.id
+        && (!account?.id || candidate.accountId !== account.id)
+        && io.sockets.sockets.has(candidate.socketId)
+      ));
+      if (!waiting) {
+        rpsMatchmakingQueue.set(currentSocket.id, {
+          socketId: currentSocket.id, accountId: account?.id ?? null, playerName,
+          avatarUrl: account?.avatarUrl ?? null, customization: account?.customization ?? {},
+        });
+        return { queued: true };
+      }
+
+      rpsMatchmakingQueue.delete(waiting.socketId);
+      const waitingSocket = io.sockets.sockets.get(waiting.socketId);
+      if (!waitingSocket) throw new RoomError("MATCH_NOT_FOUND", "That player left the queue. Try again.");
+      let created;
+      try {
+        created = rooms.createRoom(waiting.socketId, {
+          playerName: waiting.playerName, gameId: "rock-paper-scissors", accountId: waiting.accountId,
+          avatarUrl: waiting.avatarUrl, customization: waiting.customization,
+        });
+        const joinName = waiting.playerName.toLocaleLowerCase() === playerName.toLocaleLowerCase()
+          ? `Player-${playerName.slice(0, 18)}-${currentSocket.id.slice(0, 4)}`
+          : playerName;
+        const joined = rooms.joinRoom(currentSocket.id, {
+          roomCode: created.room.code, playerName: joinName, accountId: account?.id ?? null,
+          avatarUrl: account?.avatarUrl ?? null, customization: account?.customization ?? {},
+        });
+        await Promise.all([waitingSocket.join(created.room.code), currentSocket.join(created.room.code)]);
+        const room = rooms.startRoom(waitingSocket.id, created.room.code);
+        waitingSocket.emit("rps:matchmaking:found", { room, session: created.session });
+        rooms.notifyRoomUpdated(created.room.code);
+        return { queued: false, room, session: joined.session };
+      } catch (error) {
+        if (created) {
+          rooms.leaveRoom(waiting.socketId);
+          rooms.leaveRoom(currentSocket.id);
+          await waitingSocket.leave(created.room.code);
+          await currentSocket.leave(created.room.code);
+        }
+        if (waitingSocket.connected) rpsMatchmakingQueue.set(waiting.socketId, waiting);
+        rpsMatchmakingQueue.set(currentSocket.id, {
+          socketId: currentSocket.id, accountId: account?.id ?? null, playerName,
+          avatarUrl: account?.avatarUrl ?? null, customization: account?.customization ?? {},
+        });
+        throw error;
+      }
+    });
+
+    registerRequest(socket, "rps:matchmaking:cancel", () => ({
+      cancelled: rpsMatchmakingQueue.delete(socket.id),
     }));
 
     registerRequest(socket, "snakes:matchmaking:join", async (payload, currentSocket) => {
@@ -863,6 +984,8 @@ export function createMultiplayerServer({ config = readConfig(), playerStore, ro
       ludoMatchmakingQueue.delete(socket.id);
       poolMatchmakingQueue.delete(socket.id);
       chessMatchmakingQueue.delete(socket.id);
+      rpsMatchmakingQueue.delete(socket.id);
+      checkersMatchmakingQueue.delete(socket.id);
       snakesMatchmakingQueue.delete(socket.id);
       if (socket.data.accountId) roomEmojiCooldowns.delete(socket.data.accountId);
       detachAccount(socket);

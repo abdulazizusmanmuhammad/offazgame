@@ -116,7 +116,8 @@ export class PlayerStore {
         id TEXT PRIMARY KEY,
         game_id TEXT NOT NULL,
         finished_at INTEGER NOT NULL,
-        status TEXT NOT NULL CHECK(status IN ('won', 'draw'))
+        status TEXT NOT NULL CHECK(status IN ('won', 'draw')),
+        details_json TEXT NOT NULL DEFAULT '{}'
       );
       CREATE INDEX IF NOT EXISTS matches_finished_idx ON matches(finished_at, game_id);
       CREATE TABLE IF NOT EXISTS match_players (
@@ -196,6 +197,8 @@ export class PlayerStore {
       CREATE INDEX IF NOT EXISTS coin_economy_player_idx ON coin_economy_transactions(player_id, created_at DESC);
     `);
     this.migrateFriendshipSchema();
+    const matchColumns = new Set(this.db.pragma("table_info(matches)").map(({ name }) => name));
+    if (!matchColumns.has("details_json")) this.db.exec("ALTER TABLE matches ADD COLUMN details_json TEXT NOT NULL DEFAULT '{}'");
     const playerColumns = new Set(this.db.pragma("table_info(players)").map(({ name }) => name));
     if (!playerColumns.has("last_seen_at")) this.db.exec("ALTER TABLE players ADD COLUMN last_seen_at INTEGER");
     this.db.prepare(`INSERT OR IGNORE INTO coin_wallets(player_id, balance, updated_at)
@@ -310,10 +313,13 @@ export class PlayerStore {
     }
   }
 
-  recordCompletedMatch({ matchId, gameId, finishedAt, participants, status } = {}) {
+  recordCompletedMatch({ matchId, gameId, finishedAt, participants, status, details = {} } = {}) {
     if (typeof matchId !== "string" || !matchId || !Object.hasOwn(gameCatalog, gameId)) {
       throw new AccountError("INVALID_MATCH", "The completed match data is invalid.");
     }
+    if (!details || typeof details !== "object" || Array.isArray(details)) throw new AccountError("INVALID_MATCH", "Match details are invalid.");
+    const detailsJson = JSON.stringify(details);
+    if (detailsJson.length > 16_384) throw new AccountError("INVALID_MATCH", "Match details are too large to save.");
     const validParticipantCount = Array.isArray(participants)
       && participants.length >= 2
       && participants.length <= (["ludo", "snake-and-ladders"].includes(gameId) ? 4 : 2);
@@ -343,8 +349,8 @@ export class PlayerStore {
           throw new AccountError("INVALID_MATCH", "Ranked matches require registered players.");
         }
       }
-      this.db.prepare("INSERT INTO matches(id, game_id, finished_at, status) VALUES (?, ?, ?, ?)")
-        .run(matchId, gameId, finishedAt, status);
+      this.db.prepare("INSERT INTO matches(id, game_id, finished_at, status, details_json) VALUES (?, ?, ?, ?, ?)")
+        .run(matchId, gameId, finishedAt, status, detailsJson);
       for (let index = 0; index < players.length; index += 1) {
         const player = players[index];
         const opponent = players.find((candidate) => candidate.id !== player.id && (
@@ -866,12 +872,13 @@ export class PlayerStore {
   }
 
   getRecentMatches(playerId, limit = 12) {
-    return this.db.prepare(`SELECT m.id, m.game_id AS gameId, m.finished_at AS finishedAt,
+    return this.db.prepare(`SELECT m.id, m.game_id AS gameId, m.finished_at AS finishedAt, m.details_json AS detailsJson,
         mine.outcome, mine.points, opponent.id AS opponentId, opponent.username AS opponentUsername, opponent.avatar_url AS opponentAvatarUrl
       FROM match_players mine JOIN matches m ON m.id = mine.match_id
       JOIN players opponent ON opponent.id = mine.opponent_id
       WHERE mine.player_id = ? ORDER BY m.finished_at DESC, m.id DESC LIMIT ?`)
-      .all(playerId, Math.min(30, Math.max(1, limit)));
+      .all(playerId, Math.min(30, Math.max(1, limit)))
+      .map(({ detailsJson: savedDetails, ...match }) => ({ ...match, details: JSON.parse(savedDetails) }));
   }
 
   getProfile(playerId, viewerId = null) {

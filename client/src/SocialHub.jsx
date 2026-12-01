@@ -5,9 +5,14 @@ import { gameName, games } from "./gameList.js";
 import { PlayerAvatar } from "./AccountPanel.jsx";
 import "./Leaderboard.css";
 
-const inviteGames = games.filter((game) => game.id === "tic-tac-toe" || game.id === "connect-4" || game.id === "ludo" || game.id === "snake-and-ladders" || game.id === "8-ball-pool" || game.id === "chess");
+const inviteGames = games.filter((game) => game.id === "tic-tac-toe" || game.id === "connect-4" || game.id === "ludo" || game.id === "snake-and-ladders" || game.id === "8-ball-pool" || game.id === "chess" || game.id === "rock-paper-scissors");
 
 function MatchRow({ match, onOpenProfile }) {
+  const roundSummary = match.gameId === "rock-paper-scissors"
+    ? match.details?.rounds?.map((round) => Object.values(round.choices)
+      .map((choice) => `${choice[0].toUpperCase()}${choice.slice(1)}`).join(" vs "))
+      .join(" · ")
+    : "";
   return (
     <div className="history-row">
       <span className={`result-pill ${match.outcome}`}>{match.outcome}</span>
@@ -15,6 +20,7 @@ function MatchRow({ match, onOpenProfile }) {
       <div className="history-description">
         <strong>{gameName(match.gameId)}</strong>
         <span>vs <button type="button" className="inline-link" onClick={() => onOpenProfile(match.opponentId)}>{match.opponentUsername}</button></span>
+        {roundSummary && <small className="rps-match-detail">Rounds: {roundSummary}</small>}
       </div>
       <time dateTime={new Date(match.finishedAt).toISOString()}>{new Date(match.finishedAt).toLocaleDateString(undefined, { month: "short", day: "numeric", year: "numeric" })}</time>
       <strong className="history-points">+{match.points}</strong>

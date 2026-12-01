@@ -1,4 +1,4 @@
-import assert from "node:assert/strict";
+﻿import assert from "node:assert/strict";
 import { once } from "node:events";
 import test from "node:test";
 import { io as createClient } from "socket.io-client";
@@ -571,3 +571,82 @@ test("Chess quick matchmaking pairs distinct sockets and supports cancellation",
     await harness.close();
   }
 });
+
+test("Socket.IO RPS rooms hide locked choices and advance only on server countdowns", async () => {
+  const harness = await startHarness();
+  try {
+    let now = Date.now();
+    const timers = [];
+    harness.service.roomManager.now = () => now;
+    harness.service.roomManager.scheduleTimeout = (callback, delay) => {
+      const timer = { callback, delay, cancelled: false, unref() {} };
+      timers.push(timer);
+      return timer;
+    };
+    harness.service.roomManager.cancelTimeout = (timer) => { timer.cancelled = true; };
+    const host = await harness.connect();
+    const guest = await harness.connect();
+    const hostAccount = await request(host, "auth:register", { username: "RpsHostAccount", password: "a secure password for RPS" });
+    const guestAccount = await request(guest, "auth:register", { username: "RpsGuestAccount", password: "a secure password for RPS" });
+    const created = await request(host, "room:create", { playerName: "RpsHost", gameId: "rock-paper-scissors", rpsBestOf: 1, authToken: hostAccount.token });
+    const joined = await request(guest, "room:join", { playerName: "RpsGuest", roomCode: created.room.code, authToken: guestAccount.token });
+    const started = await request(host, "room:start", { roomCode: created.room.code });
+    assert.equal(started.room.game.bestOf, 1);
+    await request(host, "game:move", { roomCode: created.room.code, action: "ready" });
+    const countdown = await request(guest, "game:move", { roomCode: created.room.code, action: "ready" });
+    assert.equal(countdown.room.game.phase, "countdown");
+    now += 3_000;
+    timers.find((timer) => !timer.cancelled).callback();
+    await waitForRoom(host, (room) => room.game?.phase === "choosing");
+    const firstMove = await request(host, "game:move", { roomCode: created.room.code, action: "choose", choice: "rock" });
+    assert.equal(firstMove.room.game.submittedPlayerIds.includes(created.session.playerId), true);
+    assert.equal(Object.hasOwn(firstMove.room.game, "selections"), false);
+    assert.equal(JSON.stringify(firstMove.room.game).includes("rock"), false);
+    const finished = await request(guest, "game:move", { roomCode: created.room.code, action: "choose", choice: "scissors" });
+    assert.equal(finished.room.game.status, "won");
+    assert.equal(finished.room.game.winnerPlayerId, created.session.playerId);
+    assert.equal(finished.room.game.roundHistory[0].choices[joined.session.playerId], "scissors");
+    assert.equal(harness.service.playerStore.getWallet(hostAccount.player.id).balance, 50);
+    assert.equal(harness.service.playerStore.getWallet(guestAccount.player.id).balance, 0);
+    const savedMatch = harness.service.playerStore.getRecentMatches(hostAccount.player.id)[0];
+    assert.equal(savedMatch.details.bestOf, 1);
+    assert.equal(savedMatch.details.rounds[0].choices[hostAccount.player.id], "rock");
+    const firstRematchVote = await request(host, "game:rematch", { roomCode: created.room.code });
+    assert.equal(firstRematchVote.room.game.rematchVotes.length, 1);
+    const rematch = await request(guest, "game:rematch", { roomCode: created.room.code });
+    assert.equal(rematch.room.game.status, "playing");
+    assert.equal(rematch.room.game.phase, "ready");
+    assert.equal(rematch.room.game.bestOf, 1);
+  } finally {
+    await harness.close();
+  }
+});
+
+test("RPS quick matchmaking pairs players and supports queue cancellation", async () => {
+  const harness = await startHarness();
+  try {
+    const first = await harness.connect();
+    const second = await harness.connect();
+    const firstQueued = await request(first, "rps:matchmaking:join", { playerName: "RpsQueueOne" });
+    assert.equal(firstQueued.queued, true);
+    const secondMatch = await request(second, "rps:matchmaking:join", { playerName: "RpsQueueTwo" });
+    assert.equal(secondMatch.queued, false);
+    assert.equal(secondMatch.room.gameId, "rock-paper-scissors");
+    assert.equal(secondMatch.room.status, "started");
+    assert.equal(secondMatch.room.game.phase, "ready");
+
+    const third = await harness.connect();
+    assert.equal((await request(third, "rps:matchmaking:join", { playerName: "RpsQueueThree" })).queued, true);
+    assert.equal((await request(third, "rps:matchmaking:cancel", {})).cancelled, true);
+  } finally {
+    await harness.close();
+  }
+});
+
+
+
+
+
+
+
+
