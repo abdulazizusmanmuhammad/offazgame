@@ -1,6 +1,7 @@
 import Database from "better-sqlite3";
 import { basename, resolve } from "node:path";
 import { writeFileSync } from "node:fs";
+import { PostgresSchemaMismatchError, verifyPostgresSchema } from "./postgresSchemaVerification.js";
 
 const INSERT_BATCH_SIZE = 250;
 const VERIFY_PAGE_SIZE = 250;
@@ -155,6 +156,7 @@ function createReport(sourceInfo) {
       foreignKeyCheck: sourceInfo.foreignKeyCheck,
     },
     destination: "PostgreSQL",
+    schemaVerification: "pending",
     transactionOutcome: "not_started",
     failureCode: null,
     tables: Object.fromEntries(MIGRATION_TABLES.map(({ name }) => [name, {
@@ -284,7 +286,25 @@ export async function migrateSqliteToPostgres({ sourceInfo, client, schemaSql })
   try {
     await client.query("BEGIN");
     transactionState = "active";
-    await applySchema(client, schemaSql);
+    try {
+      await applySchema(client, schemaSql);
+    } catch (schemaError) {
+      try {
+        await client.query("ROLLBACK");
+        transactionState = "rolled_back";
+      } catch {
+        throw schemaError;
+      }
+      try {
+        await verifyPostgresSchema(client, schemaSql, MIGRATION_TABLES.map(({ name }) => name));
+        report.schemaVerification = "passed";
+      } catch (verificationError) {
+        if (verificationError instanceof PostgresSchemaMismatchError) throw verificationError;
+      }
+      throw schemaError;
+    }
+    await verifyPostgresSchema(client, schemaSql, MIGRATION_TABLES.map(({ name }) => name));
+    report.schemaVerification = "passed";
 
     for (const table of MIGRATION_TABLES) await insertTable(client, sourceInfo.db, table);
 
@@ -327,17 +347,23 @@ export async function migrateSqliteToPostgres({ sourceInfo, client, schemaSql })
     }
     report.status = "failed";
     report.failureCode = failureCode;
+    if (error instanceof PostgresSchemaMismatchError) {
+      report.schemaVerification = "failed";
+      report.failureMessage = error.message;
+    }
     report.transactionOutcome = transactionState === "committing"
       ? "unknown"
-      : transactionState === "active" && rollbackSucceeded
+      : transactionState === "rolled_back" || (transactionState === "active" && rollbackSucceeded)
         ? "rolled_back"
         : transactionState === "not_started"
           ? "not_started"
           : "unknown";
     report.completedAt = new Date().toISOString();
-    const message = report.transactionOutcome === "rolled_back"
-      ? "Migration failed and the destination transaction was rolled back."
-      : "Migration failed; inspect the destination before retrying.";
+    const message = error instanceof PostgresSchemaMismatchError
+      ? error.message
+      : report.transactionOutcome === "rolled_back"
+        ? "Migration failed and the destination transaction was rolled back."
+        : "Migration failed; inspect the destination before retrying.";
     throw new MigrationExecutionError(report, message, failureCode);
   }
 }

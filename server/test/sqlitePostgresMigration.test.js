@@ -5,6 +5,7 @@ import { join } from "node:path";
 import test from "node:test";
 import { PGlite } from "@electric-sql/pglite";
 import { PlayerStore } from "../src/playerStore.js";
+import { PostgresSchemaMismatchError, verifyPostgresSchema } from "../src/postgresSchemaVerification.js";
 import {
   MIGRATION_TABLES,
   MigrationExecutionError,
@@ -70,6 +71,21 @@ function addFixtureData(database, extraPlayers = 0) {
   }
 }
 
+async function applySchema(client) {
+  for (const statement of SCHEMA_SQL.split(";").map((sql) => sql.trim()).filter(Boolean)) {
+    await client.query(statement);
+  }
+}
+
+async function assertSchemaMismatch(client, category) {
+  await assert.rejects(
+    verifyPostgresSchema(client, SCHEMA_SQL, MIGRATION_TABLES.map(({ name }) => name)),
+    (error) => error instanceof PostgresSchemaMismatchError
+      && error.code === "POSTGRES_SCHEMA_MISMATCH"
+      && error.message.includes(`${category} mismatch`)
+      && !/password_hash|password_salt|token_hash/.test(error.message),
+  );
+}
 async function setup(t, { extraPlayers = 0 } = {}) {
   const directory = mkdtempSync(join(tmpdir(), "offazgame-migration-test-"));
   const sqlitePath = join(directory, "fixture.sqlite");
@@ -148,4 +164,108 @@ test("verification failure rolls back inserted rows rather than overwriting conf
   const equipped = await client.query("SELECT COUNT(*) AS count FROM public.player_equipped_items");
   assert.equal(String(inventory.rows[0].count), "0");
   assert.equal(String(equipped.rows[0].count), "0");
+});
+test("destination catalog verification rejects missing and incorrect schema definitions", async (t) => {
+  const { sourceInfo, client } = await setup(t);
+  await applySchema(client);
+  await verifyPostgresSchema(client, SCHEMA_SQL, MIGRATION_TABLES.map(({ name }) => name));
+
+  await client.query("ALTER TABLE public.matches RENAME COLUMN game_id TO game_key");
+  await assertSchemaMismatch(client, "columns");
+  await client.query("ALTER TABLE public.matches RENAME COLUMN game_key TO game_id");
+
+  await client.query("ALTER TABLE public.coin_wallets DROP CONSTRAINT coin_wallets_pkey");
+  await assert.rejects(
+    migrateSqliteToPostgres({ sourceInfo, client, schemaSql: SCHEMA_SQL }),
+    (error) => error instanceof MigrationExecutionError
+      && error.code === "POSTGRES_SCHEMA_MISMATCH"
+      && error.message.includes("primary keys mismatch")
+      && error.report.transactionOutcome === "rolled_back"
+      && error.report.schemaVerification === "failed",
+  );
+  const untouchedPlayers = await client.query("SELECT COUNT(*) AS count FROM public.players");
+  assert.equal(String(untouchedPlayers.rows[0].count), "0");
+  await client.query("ALTER TABLE public.coin_wallets ADD CONSTRAINT coin_wallets_pkey PRIMARY KEY(player_id)");
+
+  await client.query("ALTER TABLE public.sessions DROP CONSTRAINT sessions_player_id_fkey");
+  await assertSchemaMismatch(client, "foreign keys");
+  await client.query(`ALTER TABLE public.sessions ADD CONSTRAINT sessions_player_id_fkey
+    FOREIGN KEY(player_id) REFERENCES public.players(id) ON DELETE CASCADE`);
+  await client.query("ALTER TABLE public.sessions DROP CONSTRAINT sessions_player_id_fkey");
+  await client.query(`ALTER TABLE public.sessions ADD CONSTRAINT sessions_player_id_fkey
+    FOREIGN KEY(player_id) REFERENCES public.players(id) ON DELETE RESTRICT`);
+  await assertSchemaMismatch(client, "foreign keys");
+  await client.query("ALTER TABLE public.sessions DROP CONSTRAINT sessions_player_id_fkey");
+  await client.query(`ALTER TABLE public.sessions ADD CONSTRAINT sessions_player_id_fkey
+    FOREIGN KEY(player_id) REFERENCES public.players(id) ON DELETE CASCADE`);
+
+  await client.query("ALTER TABLE public.players DROP CONSTRAINT players_username_key_key");
+  await assertSchemaMismatch(client, "unique constraints");
+  await client.query("ALTER TABLE public.players ADD CONSTRAINT players_username_key_key UNIQUE(username_key)");
+
+  await client.query("ALTER TABLE public.coin_wallets DROP CONSTRAINT coin_wallets_balance_check");
+  await assertSchemaMismatch(client, "check constraints");
+  await client.query("ALTER TABLE public.coin_wallets ADD CONSTRAINT coin_wallets_balance_check CHECK(balance > 0)");
+  await assertSchemaMismatch(client, "check constraints");
+  await client.query("ALTER TABLE public.coin_wallets DROP CONSTRAINT coin_wallets_balance_check");
+  await client.query("ALTER TABLE public.coin_wallets ADD CONSTRAINT coin_wallets_balance_check CHECK(balance >= 0)");
+
+  await client.query("DROP INDEX public.sessions_player_idx");
+  await client.query("CREATE INDEX sessions_player_idx ON public.sessions(expires_at)");
+  await assertSchemaMismatch(client, "indexes");
+});
+
+test("missing indexes are recreated, while an existing incorrect index blocks migration", async (t) => {
+  const { sourceInfo, client } = await setup(t);
+  await applySchema(client);
+  await client.query("DROP INDEX public.sessions_player_idx");
+
+  const successfulReport = await migrateSqliteToPostgres({ sourceInfo, client, schemaSql: SCHEMA_SQL });
+  assert.equal(successfulReport.schemaVerification, "passed");
+  const repaired = await client.query(`
+    SELECT indexdef FROM pg_indexes
+    WHERE schemaname = 'public' AND indexname = 'sessions_player_idx'
+  `);
+  assert.equal(repaired.rows.length, 1);
+  assert.match(repaired.rows[0].indexdef, /USING btree \(player_id\)/);
+
+  const second = await setup(t);
+  await applySchema(second.client);
+  await second.client.query("DROP INDEX public.sessions_player_idx");
+  await second.client.query("CREATE INDEX sessions_player_idx ON public.sessions(expires_at)");
+  await assert.rejects(
+    migrateSqliteToPostgres({ sourceInfo: second.sourceInfo, client: second.client, schemaSql: SCHEMA_SQL }),
+    (error) => error instanceof MigrationExecutionError
+      && error.code === "POSTGRES_SCHEMA_MISMATCH"
+      && error.message.includes("indexes mismatch")
+      && error.report.transactionOutcome === "rolled_back"
+      && error.report.schemaVerification === "failed",
+  );
+  const playerCount = await second.client.query("SELECT COUNT(*) AS count FROM public.players");
+  assert.equal(String(playerCount.rows[0].count), "0");
+});
+test("schema creation errors are rechecked after rollback for a safe mismatch report", async (t) => {
+  const { sourceInfo, client } = await setup(t);
+  await client.query(`CREATE TABLE public.players (
+    id TEXT,
+    username TEXT NOT NULL,
+    username_key TEXT NOT NULL,
+    password_salt TEXT NOT NULL,
+    password_hash TEXT NOT NULL,
+    avatar_url TEXT,
+    last_seen_at BIGINT,
+    created_at BIGINT NOT NULL
+  )`);
+
+  await assert.rejects(
+    migrateSqliteToPostgres({ sourceInfo, client, schemaSql: SCHEMA_SQL }),
+    (error) => error instanceof MigrationExecutionError
+      && error.code === "POSTGRES_SCHEMA_MISMATCH"
+      && error.message.includes("tables mismatch")
+      && error.report.transactionOutcome === "rolled_back"
+      && error.report.schemaVerification === "failed"
+      && !/password_hash|password_salt|token_hash/.test(error.message),
+  );
+  const playerCount = await client.query("SELECT COUNT(*) AS count FROM public.players");
+  assert.equal(String(playerCount.rows[0].count), "0");
 });

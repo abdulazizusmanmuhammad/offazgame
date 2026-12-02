@@ -6,7 +6,7 @@ This tool copies the 12 OFFAZGAME application tables from a SQLite backup into P
 
 - The source must be supplied explicitly and is opened read-only. The tool does not run `PlayerStore` startup migrations against it.
 - Before connecting, the tool checks SQLite `integrity_check`, `foreign_key_check`, the exact supported table/column set, and row counts.
-- PostgreSQL schema creation and data inserts run inside one transaction. Inserts use `ON CONFLICT DO NOTHING`; existing data is never updated or deleted. A retry is accepted only when every row and table count verifies exactly.
+- PostgreSQL schema creation and data inserts run inside one transaction. After `CREATE IF NOT EXISTS`, the tool compares the destination catalogs with an isolated reference schema for the migration SQL: tables, columns, primary/foreign/unique/check constraints, and indexes. A mismatch aborts before data insertion. Inserts use `ON CONFLICT DO NOTHING`; existing data is never updated or deleted. A retry is accepted only when schema, every row, and table counts verify exactly.
 - A verification failure rolls the transaction back. If a commit or rollback outcome cannot be confirmed, inspect the destination before retrying.
 - Remote PostgreSQL hosts are blocked unless `--allow-remote` is present. That switch is only a safety gate; it is not approval to migrate production or connect to Supabase.
 - Password salts/hashes, session token hashes, row values, and database URLs are not written to logs or verification reports.
