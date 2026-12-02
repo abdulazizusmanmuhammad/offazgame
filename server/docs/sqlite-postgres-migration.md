@@ -36,6 +36,28 @@ Choose a new report filename for every run; existing report files are never over
 
 For any future, separately approved remote rehearsal, the command also requires `--allow-remote`. Do not add that flag for this offline-tooling task. No connection to Supabase, production migration, authentication switch, or application database change is performed as part of creating or testing this tool.
 
+## Backend-only PostgreSQL security preparation
+
+The local draft migrations/postgres/002_backend_only_security.sql is separate from the data migration and is never run by the migration tool. Do not apply it until source and destination data are verified and the security plan is approved. It is a one-time transaction; role conflicts, missing tables, unexpected memberships, existing policies, or unreviewed dependent objects cause preflight failure. The script does not change table ownership and never drops existing policies.
+
+The draft creates only offazgame_runtime as a login, with no superuser, database/role creation, inherited privileges, or RLS bypass. Its grants are mapped to the current SQLite PlayerStore operations table by table; re-check that map when a PostgreSQL store is implemented. Its RLS policy permits all rows only to this trusted server role and does not provide per-player row isolation. Preserve existing application authentication and enforce player authorization in the backend. Do not use the migration role as the runtime role or expose service_role credentials.
+
+The SQL expects anon, authenticated, service_role, and the temporary offazgame_migrator role to exist. The migration login must be provisioned separately before an approved migration, used only for that migration, and disabled by this hardening script after the tables are verified. It needs database CREATE for the migration verifier temporary schema, schema CREATE for initial DDL, and table ownership or equivalent privileges for DDL/index creation. The current migration tool does not SET ROLE. This SQL preflight requires the 12 migrated tables to be owned by offazgame_migrator; it does not transfer ownership. If another role owns any table, stop and prepare a separately reviewed ownership plan rather than changing it blindly. After hardening, offazgame_migrator is NOLOGIN and its database/schema CREATE is revoked.
+
+The script refuses to continue when API roles are members of other roles, when existing policies are present, when app tables have unexpected owners, or when API-accessible views/functions or app-owned sequences require review. It does not revoke privileges from unrelated objects in public. Audit those objects and effective ACLs separately. Supabase exposed-schema configuration is external to SQL and must be checked; remove public from Data API exposure if browser direct access is not intended.
+
+Default privilege revokes apply to offazgame_migrator. Default ACLs are per object-creating role. Configure them for every future DDL creator, and explicitly add RLS and grants for future tables; PostgreSQL does not enable RLS automatically. Existing table owners bypass RLS unless FORCE ROW LEVEL SECURITY is set. This draft preserves ownership; verify that the existing owner is a protected administrative/migration role and is never used by the app.
+
+No sequences are defined by the current 12-table schema. If a sequence, view, or function is added, review its privileges before exposure. The script fails for app-owned sequences, API-accessible views over app data, and executable SECURITY DEFINER functions in public rather than altering unrelated objects.
+
+The active backend still uses SQLite. Creating offazgame_runtime does not switch the application or introduce Supabase Auth. The direct PostgreSQL connection and credential remain future, separately approved work.
+
+### Static security-draft tests
+
+From the server directory, run: node --test test/postgresSecurityMigration.test.js
+
+These tests inspect SQL text only. They do not execute SQL, connect to PostgreSQL, or verify live catalog state. A disposable PostgreSQL integration test is required after explicit approval and before applying the draft.
+
 ## Schema and verification
 
 `migrations\postgres\001_initial_schema.sql` creates the PostgreSQL tables, constraints, and indexes corresponding to the SQLite schema in `src\playerStore.js`. The generated JSON report records source and destination row counts and a per-table content-match result, but never includes record values or hashes.
