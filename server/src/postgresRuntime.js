@@ -5,6 +5,16 @@ import { getShopItem } from "./shopCatalog.js";
 
 export const POSTGRES_RUNTIME_DATABASE_URL = "OFFAZGAME_POSTGRES_DATABASE_URL";
 const SESSION_LIFETIME_MS = 30 * 24 * 60 * 60 * 1000;
+const DAILY_CHALLENGE_DEFINITIONS = Object.freeze([
+  { id: "play-one", title: "Warm-up", description: "Complete one multiplayer match.", metric: "matches", target: 1, reward: 15 },
+  { id: "win-one", title: "Daily victory", description: "Win one multiplayer match.", metric: "wins", target: 1, reward: 25 },
+  { id: "play-three", title: "Game night", description: "Complete three multiplayer matches.", metric: "matches", target: 3, reward: 40 },
+]);
+const MILESTONE_DEFINITIONS = Object.freeze([
+  { id: "first-win", title: "First victory", description: "Record your first ranked win.", metric: "wins", target: 1, reward: 25 },
+  { id: "ten-matches", title: "Regular player", description: "Complete ten ranked matches.", metric: "matches", target: 10, reward: 50 },
+  { id: "twenty-five-wins", title: "Arena legend", description: "Win twenty-five ranked matches.", metric: "wins", target: 25, reward: 150 },
+]);
 
 export class PostgresRuntimeError extends Error {
   constructor(code, message, options = {}) {
@@ -68,6 +78,10 @@ function publicPlayer(player) {
     coins: safeBigIntNumber(player.coins ?? player.balance, "coin balance"),
     createdAt: safeBigIntNumber(player.created_at, "created_at"),
   };
+}
+
+function utcDateKey(timestamp) {
+  return new Date(timestamp).toISOString().slice(0, 10);
 }
 
 export function readPostgresRuntimeConfig(environment = process.env) {
@@ -813,6 +827,380 @@ export class PostgresPlayerStore {
         playerId: relationRow.player_low_id === playerId
           ? relationRow.player_high_id
           : relationRow.player_low_id,
+      };
+    });
+  }
+
+  async getWallet(playerId) {
+    const result = await this.pool.query(
+      `SELECT COALESCE(w.balance, 0) AS balance
+       FROM public.players p
+       LEFT JOIN public.coin_wallets w ON w.player_id = p.id
+       WHERE p.id = $1`,
+      [playerId],
+    );
+    if (!result.rows.length) {
+      throw new AccountError("PLAYER_NOT_FOUND", "That player could not be found.");
+    }
+    return {
+      playerId,
+      balance: safeBigIntNumber(result.rows[0].balance, "coin balance"),
+    };
+  }
+
+  async purchaseShopItem(playerId, itemId) {
+    const item = getShopItem(itemId);
+    if (!item) throw new AccountError("ITEM_NOT_FOUND", "That shop item is unavailable.");
+    const purchasedAt = safeBigIntNumber(this.now(), "purchased_at");
+
+    return this.withTransaction(async (client) => {
+      const wallet = await client.query(
+        `SELECT balance
+         FROM public.coin_wallets
+         WHERE player_id = $1
+         FOR UPDATE`,
+        [playerId],
+      );
+      if (!wallet.rows.length) {
+        throw new AccountError("PLAYER_NOT_FOUND", "That player could not be found.");
+      }
+
+      const owned = await client.query(
+        "SELECT 1 FROM public.player_inventory WHERE player_id = $1 AND item_id = $2",
+        [playerId, item.id],
+      );
+      if (owned.rows.length) {
+        throw new AccountError("ITEM_OWNED", "You already own this item.");
+      }
+
+      const balance = safeBigIntNumber(wallet.rows[0].balance, "coin balance");
+      if (balance < item.price) {
+        throw new AccountError("INSUFFICIENT_COINS", "You do not have enough coins for this item.");
+      }
+
+      await client.query(
+        "INSERT INTO public.player_inventory(player_id, item_id, purchased_at) VALUES ($1, $2, $3)",
+        [playerId, item.id, purchasedAt],
+      );
+      const deducted = await client.query(
+        `UPDATE public.coin_wallets
+         SET balance = balance - $1, updated_at = $2
+         WHERE player_id = $3 AND balance >= $1
+         RETURNING balance`,
+        [item.price, purchasedAt, playerId],
+      );
+      if (!deducted.rows.length) {
+        throw new AccountError("INSUFFICIENT_COINS", "You do not have enough coins for this item.");
+      }
+      const balanceAfter = safeBigIntNumber(deducted.rows[0].balance, "coin balance");
+      await client.query(
+        `INSERT INTO public.coin_economy_transactions
+         (id, player_id, item_id, delta, reason, source_key, balance_after, created_at)
+         VALUES ($1, $2, $3, $4, 'shop_purchase', $5, $6, $7)`,
+        [randomUUID(), playerId, item.id, -item.price, `purchase:${item.id}`, balanceAfter, purchasedAt],
+      );
+      return {
+        wallet: { playerId, balance: balanceAfter },
+        item,
+      };
+    });
+  }
+
+  async ownsShopItem(playerId, itemId) {
+    if (!getShopItem(itemId)) return false;
+    const result = await this.pool.query(
+      "SELECT 1 FROM public.player_inventory WHERE player_id = $1 AND item_id = $2",
+      [playerId, itemId],
+    );
+    return result.rows.length > 0;
+  }
+
+  async getCoinHistory(playerId, limit = 50) {
+    const result = await this.pool.query(
+      `SELECT * FROM (
+         SELECT ct.id, ct.player_id AS "playerId", ct.match_id AS "matchId", ct.coins,
+                ct.reason, ct.created_at AS "createdAt", ct.balance_after AS "balanceAfter",
+                m.game_id AS "gameId", opponent.id AS "opponentId",
+                opponent.username AS "opponentUsername", NULL AS "itemId"
+         FROM public.coin_transactions ct
+         JOIN public.matches m ON m.id = ct.match_id
+         JOIN public.match_players mine
+           ON mine.match_id = ct.match_id AND mine.player_id = ct.player_id
+         JOIN public.players opponent ON opponent.id = mine.opponent_id
+         WHERE ct.player_id = $1
+         UNION ALL
+         SELECT et.id, et.player_id AS "playerId", NULL AS "matchId", et.delta AS coins,
+                et.reason, et.created_at AS "createdAt", et.balance_after AS "balanceAfter",
+                NULL AS "gameId", NULL AS "opponentId", NULL AS "opponentUsername",
+                et.item_id AS "itemId"
+         FROM public.coin_economy_transactions et
+         WHERE et.player_id = $1
+       ) history
+       ORDER BY "createdAt" DESC, id DESC
+       LIMIT $2`,
+      [playerId, Math.min(100, Math.max(1, Number.isInteger(limit) ? limit : 50))],
+    );
+    return result.rows.map((row) => ({
+      ...row,
+      coins: safeBigIntNumber(row.coins, "coins"),
+      createdAt: safeBigIntNumber(row.createdAt, "created_at"),
+      balanceAfter: safeBigIntNumber(row.balanceAfter, "balance_after"),
+      itemName: getShopItem(row.itemId)?.name ?? null,
+    }));
+  }
+
+  async getCoinLeaderboard({ viewerId = null, search = "", page = 1, pageSize = 20 } = {}) {
+    const safePage = Number.isInteger(page) ? Math.min(1_000_000, Math.max(1, page)) : 1;
+    const safePageSize = Number.isInteger(pageSize) ? Math.min(50, Math.max(1, pageSize)) : 20;
+    const safeSearch = typeof search === "string" ? search.trim().slice(0, 40) : "";
+    const searchPattern = safeSearch.replace(/[\\%_]/g, "\\$&");
+    const ranked = `WITH ranked AS (
+      SELECT p.id, p.username, p.avatar_url, COALESCE(w.balance, 0) AS coins,
+        ROW_NUMBER() OVER (
+          ORDER BY COALESCE(w.balance, 0) DESC,
+                   lower(p.username) ASC,
+                   p.username ASC,
+                   p.id ASC
+        ) AS position
+      FROM public.players p
+      LEFT JOIN public.coin_wallets w ON w.player_id = p.id
+    )`;
+    const searchParams = safeSearch ? [`%${searchPattern}%`] : [];
+    const searchClause = safeSearch ? "WHERE username ILIKE $1 ESCAPE '\\'" : "";
+
+    const entriesResult = await this.pool.query(
+      `${ranked}
+       SELECT *, COUNT(*) OVER() AS total
+       FROM ranked
+       ${searchClause}
+       ORDER BY position
+       LIMIT ${safePageSize} OFFSET ${(safePage - 1) * safePageSize}`,
+      searchParams,
+    );
+    let total = entriesResult.rows[0]?.total;
+    if (total === undefined) {
+      const countResult = await this.pool.query(
+        `${ranked} SELECT COUNT(*) AS total FROM ranked ${searchClause}`,
+        searchParams,
+      );
+      total = countResult.rows[0].total;
+    }
+
+    let currentPlayer = null;
+    if (viewerId) {
+      const currentResult = await this.pool.query(
+        `${ranked} SELECT * FROM ranked WHERE id = $1`,
+        [viewerId],
+      );
+      currentPlayer = currentResult.rows[0] ?? null;
+    }
+    const entries = await this.decoratePlayerRowsInternal(
+      entriesResult.rows.map((row) => {
+        const { total: _total, ...entry } = row;
+        return {
+          ...entry,
+          coins: safeBigIntNumber(entry.coins, "coin balance"),
+        };
+      }),
+    );
+    let currentPlayerDecorated = null;
+    if (currentPlayer) {
+      currentPlayer = {
+        ...currentPlayer,
+        coins: safeBigIntNumber(currentPlayer.coins, "coin balance"),
+      };
+      [currentPlayerDecorated] = await this.decoratePlayerRowsInternal([currentPlayer]);
+    }
+    return {
+      page: safePage,
+      pageSize: safePageSize,
+      total: safeBigIntNumber(total, "total"),
+      entries,
+      currentPlayer: currentPlayerDecorated,
+    };
+  }
+
+  async getDailyChallenges(playerId) {
+    const now = safeBigIntNumber(this.now(), "challenge timestamp");
+    const date = utcDateKey(now);
+    const start = Date.parse(`${date}T00:00:00.000Z`);
+    const progressResult = await this.pool.query(
+      `SELECT COUNT(*) AS matches,
+              COALESCE(SUM(CASE WHEN mp.outcome = 'win' THEN 1 ELSE 0 END), 0) AS wins
+       FROM public.match_players mp
+       JOIN public.matches m ON m.id = mp.match_id
+       WHERE mp.player_id = $1
+         AND m.finished_at >= $2
+         AND m.finished_at <= $3`,
+      [playerId, start, now],
+    );
+    const progress = progressResult.rows[0] ?? { matches: 0, wins: 0 };
+    const claimsResult = await this.pool.query(
+      `SELECT source_key
+       FROM public.coin_economy_transactions
+       WHERE player_id = $1
+         AND reason = 'daily_challenge'
+         AND source_key LIKE $2 ESCAPE '\\'`,
+      [playerId, `daily:${date}:%`],
+    );
+    const claims = new Set(claimsResult.rows.map((row) => row.source_key));
+    return DAILY_CHALLENGE_DEFINITIONS.map((challenge) => {
+      const current = safeBigIntNumber(progress[challenge.metric], "challenge progress");
+      const claimed = claims.has(`daily:${date}:${challenge.id}`);
+      return {
+        ...challenge,
+        date,
+        progress: current,
+        claimed,
+        available: current >= challenge.target && !claimed,
+      };
+    });
+  }
+
+  async claimDailyChallenge(playerId, challengeId) {
+    const challenge = DAILY_CHALLENGE_DEFINITIONS.find(({ id }) => id === challengeId);
+    if (!challenge) throw new AccountError("CHALLENGE_NOT_FOUND", "That daily challenge is unavailable.");
+    const now = safeBigIntNumber(this.now(), "challenge timestamp");
+    const date = utcDateKey(now);
+    const sourceKey = `daily:${date}:${challenge.id}`;
+    const start = Date.parse(`${date}T00:00:00.000Z`);
+
+    return this.withTransaction(async (client) => {
+      const progressResult = await client.query(
+        `SELECT COUNT(*) AS matches,
+                COALESCE(SUM(CASE WHEN mp.outcome = 'win' THEN 1 ELSE 0 END), 0) AS wins
+         FROM public.match_players mp
+         JOIN public.matches m ON m.id = mp.match_id
+         WHERE mp.player_id = $1
+           AND m.finished_at >= $2
+           AND m.finished_at <= $3`,
+        [playerId, start, now],
+      );
+      const progress = progressResult.rows[0];
+      if (safeBigIntNumber(progress[challenge.metric], "challenge progress") < challenge.target) {
+        throw new AccountError("CHALLENGE_INCOMPLETE", "Complete the challenge in multiplayer matches before claiming it.");
+      }
+
+      const existingClaim = await client.query(
+        `SELECT 1 FROM public.coin_economy_transactions
+         WHERE player_id = $1 AND source_key = $2
+         FOR UPDATE`,
+        [playerId, sourceKey],
+      );
+      if (existingClaim.rows.length) {
+        throw new AccountError("REWARD_CLAIMED", "You already claimed this daily challenge.");
+      }
+
+      const wallet = await client.query(
+        `SELECT balance FROM public.coin_wallets
+         WHERE player_id = $1
+         FOR UPDATE`,
+        [playerId],
+      );
+      if (!wallet.rows.length) {
+        throw new AccountError("PLAYER_NOT_FOUND", "That player could not be found.");
+      }
+      const balanceAfter = safeBigIntNumber(wallet.rows[0].balance, "coin balance") + challenge.reward;
+      await client.query(
+        `UPDATE public.coin_wallets
+         SET balance = $1, updated_at = $2
+         WHERE player_id = $3`,
+        [balanceAfter, now, playerId],
+      );
+      await client.query(
+        `INSERT INTO public.coin_economy_transactions
+         (id, player_id, item_id, delta, reason, source_key, balance_after, created_at)
+         VALUES ($1, $2, NULL, $3, 'daily_challenge', $4, $5, $6)`,
+        [randomUUID(), playerId, challenge.reward, sourceKey, balanceAfter, now],
+      );
+      return {
+        wallet: { playerId, balance: balanceAfter },
+        challenge: { ...challenge, date },
+      };
+    });
+  }
+
+  async getMilestones(playerId) {
+    const totals = await this.pool.query(
+      `SELECT COALESCE(wins, 0) AS wins, COALESCE(matches, 0) AS matches
+       FROM public.ranking_totals
+       WHERE player_id = $1 AND scope_id = 'global'`,
+      [playerId],
+    );
+    const row = totals.rows[0] ?? { wins: 0, matches: 0 };
+    const claims = await this.pool.query(
+      `SELECT source_key
+       FROM public.coin_economy_transactions
+       WHERE player_id = $1 AND reason = 'milestone_reward'`,
+      [playerId],
+    );
+    const claimedKeys = new Set(claims.rows.map((row) => row.source_key));
+    return MILESTONE_DEFINITIONS.map((milestone) => {
+      const progress = safeBigIntNumber(row[milestone.metric], "milestone progress");
+      const claimed = claimedKeys.has(`milestone:${milestone.id}`);
+      return {
+        ...milestone,
+        progress,
+        claimed,
+        available: progress >= milestone.target && !claimed,
+      };
+    });
+  }
+
+  async claimMilestone(playerId, milestoneId) {
+    const milestone = MILESTONE_DEFINITIONS.find(({ id }) => id === milestoneId);
+    if (!milestone) throw new AccountError("MILESTONE_NOT_FOUND", "That milestone is unavailable.");
+    const now = safeBigIntNumber(this.now(), "milestone timestamp");
+    const sourceKey = `milestone:${milestone.id}`;
+
+    return this.withTransaction(async (client) => {
+      const totals = await client.query(
+        `SELECT COALESCE(wins, 0) AS wins, COALESCE(matches, 0) AS matches
+         FROM public.ranking_totals
+         WHERE player_id = $1 AND scope_id = 'global'
+         FOR UPDATE`,
+        [playerId],
+      );
+      const row = totals.rows[0] ?? { wins: 0, matches: 0 };
+      if (safeBigIntNumber(row[milestone.metric], "milestone progress") < milestone.target) {
+        throw new AccountError("MILESTONE_INCOMPLETE", "Reach the milestone in completed multiplayer matches before claiming it.");
+      }
+
+      const existingClaim = await client.query(
+        `SELECT 1 FROM public.coin_economy_transactions
+         WHERE player_id = $1 AND source_key = $2
+         FOR UPDATE`,
+        [playerId, sourceKey],
+      );
+      if (existingClaim.rows.length) {
+        throw new AccountError("REWARD_CLAIMED", "You already claimed this milestone.");
+      }
+
+      const wallet = await client.query(
+        `SELECT balance FROM public.coin_wallets
+         WHERE player_id = $1
+         FOR UPDATE`,
+        [playerId],
+      );
+      if (!wallet.rows.length) {
+        throw new AccountError("PLAYER_NOT_FOUND", "That player could not be found.");
+      }
+      const balanceAfter = safeBigIntNumber(wallet.rows[0].balance, "coin balance") + milestone.reward;
+      await client.query(
+        `UPDATE public.coin_wallets
+         SET balance = $1, updated_at = $2
+         WHERE player_id = $3`,
+        [balanceAfter, now, playerId],
+      );
+      await client.query(
+        `INSERT INTO public.coin_economy_transactions
+         (id, player_id, item_id, delta, reason, source_key, balance_after, created_at)
+         VALUES ($1, $2, NULL, $3, 'milestone_reward', $4, $5, $6)`,
+        [randomUUID(), playerId, milestone.reward, sourceKey, balanceAfter, now],
+      );
+      return {
+        wallet: { playerId, balance: balanceAfter },
+        milestone,
       };
     });
   }

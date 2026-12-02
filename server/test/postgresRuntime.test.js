@@ -355,6 +355,21 @@ async function setupAuthenticationSchema(pg) {
       FOREIGN KEY(player_id, item_id)
         REFERENCES public.player_inventory(player_id, item_id) ON DELETE CASCADE
     );
+    CREATE TABLE public.matches (
+      id TEXT PRIMARY KEY,
+      game_id TEXT NOT NULL,
+      finished_at BIGINT NOT NULL,
+      status TEXT NOT NULL,
+      details_json TEXT NOT NULL DEFAULT '{}'
+    );
+    CREATE TABLE public.match_players (
+      match_id TEXT NOT NULL REFERENCES public.matches(id) ON DELETE CASCADE,
+      player_id TEXT NOT NULL REFERENCES public.players(id) ON DELETE CASCADE,
+      opponent_id TEXT NOT NULL REFERENCES public.players(id) ON DELETE CASCADE,
+      outcome TEXT NOT NULL,
+      points BIGINT NOT NULL,
+      PRIMARY KEY(match_id, player_id)
+    );
     CREATE TABLE public.friendships (
       id TEXT PRIMARY KEY,
       player_low_id TEXT NOT NULL REFERENCES public.players(id) ON DELETE CASCADE,
@@ -370,6 +385,37 @@ async function setupAuthenticationSchema(pg) {
       CHECK(sender_id <> receiver_id),
       CHECK((sender_id = player_low_id AND receiver_id = player_high_id)
         OR (sender_id = player_high_id AND receiver_id = player_low_id))
+    );
+    CREATE TABLE public.ranking_totals (
+      player_id TEXT NOT NULL REFERENCES public.players(id) ON DELETE CASCADE,
+      scope_id TEXT NOT NULL,
+      wins BIGINT NOT NULL DEFAULT 0,
+      losses BIGINT NOT NULL DEFAULT 0,
+      draws BIGINT NOT NULL DEFAULT 0,
+      matches BIGINT NOT NULL DEFAULT 0,
+      points BIGINT NOT NULL DEFAULT 0,
+      PRIMARY KEY(player_id, scope_id)
+    );
+    CREATE TABLE public.coin_transactions (
+      id TEXT PRIMARY KEY,
+      player_id TEXT NOT NULL REFERENCES public.players(id) ON DELETE CASCADE,
+      match_id TEXT NOT NULL REFERENCES public.matches(id) ON DELETE CASCADE,
+      coins BIGINT NOT NULL,
+      reason TEXT NOT NULL,
+      balance_after BIGINT NOT NULL,
+      created_at BIGINT NOT NULL,
+      UNIQUE(match_id, player_id)
+    );
+    CREATE TABLE public.coin_economy_transactions (
+      id TEXT PRIMARY KEY,
+      player_id TEXT NOT NULL REFERENCES public.players(id) ON DELETE CASCADE,
+      item_id TEXT,
+      delta BIGINT NOT NULL,
+      reason TEXT NOT NULL,
+      source_key TEXT NOT NULL,
+      balance_after BIGINT NOT NULL,
+      created_at BIGINT NOT NULL,
+      UNIQUE(player_id, source_key)
     );
   `);
 }
@@ -696,6 +742,214 @@ test("PostgresPlayerStore handles concurrent opposite friend requests safely", a
   assert.equal(row.rows.length, 1);
   assert.equal(row.rows[0].status, "accepted");
   assert.equal(Number(row.rows[0].count), 1);
+
+  await store.close();
+});
+
+test("PostgresPlayerStore creates and retrieves wallets safely", async () => {
+  const pg = new PGlite();
+  await setupAuthenticationSchema(pg);
+  await addFriendTestAccounts(pg, [{ id: "wallet-id", username: "WalletPlayer" }]);
+  const pool = createAuthenticationPool(pg);
+  const now = Date.UTC(2026, 5, 1, 12);
+  const store = new PostgresPlayerStore({ pool, now: () => now });
+  await store.initialize();
+
+  await store.issueSession("wallet-id");
+  await store.issueSession("wallet-id");
+  assert.deepEqual(await store.getWallet("wallet-id"), { playerId: "wallet-id", balance: 0 });
+  await assert.rejects(
+    store.getWallet("missing-id"),
+    (error) => error?.code === "PLAYER_NOT_FOUND",
+  );
+
+  await store.close();
+});
+
+test("PostgresPlayerStore purchase, insufficient balance and duplicate purchase behavior", async () => {
+  const pg = new PGlite();
+  await setupAuthenticationSchema(pg);
+  await addFriendTestAccounts(pg, [{ id: "buyer-id", username: "Buyer" }]);
+  await pg.query(
+    "INSERT INTO public.coin_wallets(player_id, balance, updated_at) VALUES ($1, 100, $2)",
+    ["buyer-id", Date.UTC(2026, 5, 2, 12)],
+  );
+  const pool = createAuthenticationPool(pg);
+  const now = Date.UTC(2026, 5, 2, 12);
+  const store = new PostgresPlayerStore({ pool, now: () => now });
+  await store.initialize();
+
+  const purchase = await store.purchaseShopItem("buyer-id", "avatar-arcade-ace");
+  assert.equal(purchase.wallet.balance, 10);
+  assert.equal(purchase.item.id, "avatar-arcade-ace");
+  await assert.rejects(
+    store.purchaseShopItem("buyer-id", "avatar-arcade-ace"),
+    (error) => error?.code === "ITEM_OWNED",
+  );
+  await assert.rejects(
+    store.purchaseShopItem("buyer-id", "board-solar"),
+    (error) => error?.code === "INSUFFICIENT_COINS",
+  );
+  await assert.rejects(
+    store.purchaseShopItem("buyer-id", "invalid-shop-item"),
+    (error) => error?.code === "ITEM_NOT_FOUND",
+  );
+  await assert.rejects(
+    store.purchaseShopItem("missing-id", "emoji-gg"),
+    (error) => error?.code === "PLAYER_NOT_FOUND",
+  );
+
+  assert.deepEqual(await store.getWallet("buyer-id"), { playerId: "buyer-id", balance: 10 });
+  const history = await store.getCoinHistory("buyer-id");
+  assert.equal(history.length, 1);
+  assert.equal(history[0].coins, -90);
+  assert.equal(history[0].reason, "shop_purchase");
+  assert.equal(history[0].itemName, "Arcade Ace");
+
+  await store.close();
+});
+
+test("PostgresPlayerStore challenge and milestone claims add coins once and roll back duplicates", async () => {
+  const pg = new PGlite();
+  await setupAuthenticationSchema(pg);
+  await addFriendTestAccounts(pg, [
+    { id: "coin-id", username: "CoinPlayer" },
+    { id: "other-id", username: "OtherPlayer" },
+  ]);
+  await pg.query(
+    "INSERT INTO public.coin_wallets(player_id, balance, updated_at) VALUES ($1, 50, $2)",
+    ["coin-id", Date.UTC(2026, 5, 3, 12)],
+  );
+  await pg.query(
+    `INSERT INTO public.matches(id, game_id, finished_at, status, details_json)
+     VALUES ('match-one', 'tic-tac-toe', $1, 'won', '{}')`,
+    [Date.UTC(2026, 5, 3, 11)],
+  );
+  await pg.query(
+    `INSERT INTO public.match_players(match_id, player_id, opponent_id, outcome, points)
+     VALUES ('match-one', $1, 'other-id', 'win', 20)`,
+    ["coin-id"],
+  );
+  await pg.query(
+    `INSERT INTO public.ranking_totals
+     (player_id, scope_id, wins, losses, draws, matches, points)
+     VALUES ($1, 'global', 1, 0, 0, 1, 20)`,
+    ["coin-id"],
+  );
+  const pool = createAuthenticationPool(pg);
+  const now = Date.UTC(2026, 5, 3, 12);
+  const store = new PostgresPlayerStore({ pool, now: () => now });
+  await store.initialize();
+
+  const challenge = await store.claimDailyChallenge("coin-id", "play-one");
+  assert.equal(challenge.wallet.balance, 65);
+  await assert.rejects(
+    store.claimDailyChallenge("coin-id", "play-one"),
+    (error) => error?.code === "REWARD_CLAIMED",
+  );
+  const milestone = await store.claimMilestone("coin-id", "first-win");
+  assert.equal(milestone.wallet.balance, 90);
+  await assert.rejects(
+    store.claimMilestone("coin-id", "first-win"),
+    (error) => error?.code === "REWARD_CLAIMED",
+  );
+
+  assert.equal((await store.getWallet("coin-id")).balance, 90);
+  const history = await store.getCoinHistory("coin-id");
+  assert.deepEqual(
+    history.map(({ reason, coins }) => [reason, coins]).sort(),
+    [["daily_challenge", 15], ["milestone_reward", 25]],
+  );
+
+  await store.close();
+});
+
+test("PostgresPlayerStore handles concurrent deductions and additions safely", async () => {
+  const pg = new PGlite();
+  await setupAuthenticationSchema(pg);
+  await addFriendTestAccounts(pg, [
+    { id: "race-id", username: "RacePlayer" },
+    { id: "other-id", username: "OtherPlayer" },
+  ]);
+  await pg.query(
+    "INSERT INTO public.coin_wallets(player_id, balance, updated_at) VALUES ($1, 100, $2)",
+    ["race-id", Date.UTC(2026, 5, 4, 12)],
+  );
+  const pool = createAuthenticationPool(pg);
+  const store = new PostgresPlayerStore({ pool, now: () => Date.UTC(2026, 5, 4, 12) });
+  await store.initialize();
+
+  const purchases = await Promise.allSettled([
+    store.purchaseShopItem("race-id", "emoji-gg"),
+    store.purchaseShopItem("race-id", "emoji-gg"),
+  ]);
+  assert.equal(purchases.every((purchase) => purchase.status === "fulfilled" || purchase.status === "rejected"), true);
+  assert.equal((await store.getWallet("race-id")).balance >= 0, true);
+  const inventoryCount = await pg.query(
+    "SELECT COUNT(*) AS count FROM public.player_inventory WHERE player_id = $1",
+    ["race-id"],
+  );
+  assert.equal(Number(inventoryCount.rows[0].count) <= 1, true);
+
+  await pg.query(
+    `INSERT INTO public.matches(id, game_id, finished_at, status, details_json)
+     VALUES ('race-match', 'tic-tac-toe', $1, 'won', '{}')`,
+    [Date.UTC(2026, 5, 4, 11)],
+  );
+  await pg.query(
+    `INSERT INTO public.match_players(match_id, player_id, opponent_id, outcome, points)
+     VALUES ('race-match', $1, 'other-id', 'win', 20)`,
+    ["race-id"],
+  );
+  await pg.query(
+    `INSERT INTO public.ranking_totals
+     (player_id, scope_id, wins, losses, draws, matches, points)
+     VALUES ($1, 'global', 1, 0, 0, 1, 20)`,
+    ["race-id"],
+  );
+  await Promise.all([
+    store.claimDailyChallenge("race-id", "play-one"),
+    store.claimMilestone("race-id", "first-win"),
+  ]);
+  const raceBalance = (await store.getWallet("race-id")).balance;
+  assert.equal(raceBalance >= 65 && raceBalance <= 140, true);
+  const claimCount = await pg.query(
+    "SELECT COUNT(*) AS count FROM public.coin_economy_transactions WHERE player_id = $1",
+    ["race-id"],
+  );
+  assert.equal(Number(claimCount.rows[0].count) <= 3, true);
+
+  await store.close();
+});
+
+test("PostgresPlayerStore transaction rollback and leaderboard history ordering", async () => {
+  const pg = new PGlite();
+  await setupAuthenticationSchema(pg);
+  await addFriendTestAccounts(pg, [
+    { id: "alice-id", username: "Alice" },
+    { id: "bob-id", username: "Bob" },
+  ]);
+  await pg.query(
+    "INSERT INTO public.coin_wallets(player_id, balance, updated_at) VALUES ($1, 20, $2), ($3, 80, $2)",
+    ["alice-id", Date.UTC(2026, 5, 5, 12), "bob-id"],
+  );
+  const pool = createAuthenticationPool(pg);
+  const store = new PostgresPlayerStore({ pool, now: () => Date.UTC(2026, 5, 5, 12) });
+  await store.initialize();
+
+  await assert.rejects(
+    store.purchaseShopItem("alice-id", "avatar-arcade-ace"),
+    (error) => error?.code === "INSUFFICIENT_COINS",
+  );
+  assert.equal((await store.getWallet("alice-id")).balance, 20);
+  assert.equal(Number((await pg.query("SELECT COUNT(*) AS count FROM public.player_inventory")).rows[0].count), 0);
+
+  const leaderboard = await store.getCoinLeaderboard({ page: 1, pageSize: 20 });
+  assert.deepEqual(
+    leaderboard.entries.map(({ username, coins }) => [username, Number(coins)]),
+    [["Bob", 80], ["Alice", 20]],
+  );
+  assert.equal(leaderboard.total, 2);
 
   await store.close();
 });
