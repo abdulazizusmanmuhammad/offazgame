@@ -55,6 +55,65 @@ export class MigrationExecutionError extends Error {
   }
 }
 
+export function createPostgresMigrationClientConfig(value, allowRemote) {
+  if (!value) {
+    throw new MigrationInputError(
+      "Set OFFAZGAME_MIGRATION_DATABASE_URL explicitly before running the migration.",
+      "DATABASE_URL_REQUIRED",
+    );
+  }
+
+  let url;
+  try {
+    url = new URL(value);
+  } catch {
+    throw new MigrationInputError("The migration database URL is invalid.", "DATABASE_URL_INVALID");
+  }
+  if (!["postgres:", "postgresql:"].includes(url.protocol) || !url.hostname) {
+    throw new MigrationInputError("The migration database URL must use PostgreSQL.", "DATABASE_URL_INVALID");
+  }
+
+  const host = url.hostname.replace(/^\[|\]$/g, "").toLowerCase();
+  const isLoopback = host === "localhost" || host === "127.0.0.1" || host === "::1";
+  if (!isLoopback && !allowRemote) {
+    throw new MigrationInputError(
+      "Remote PostgreSQL destinations are disabled unless --allow-remote is explicitly supplied.",
+      "REMOTE_DESTINATION_BLOCKED",
+    );
+  }
+
+  const sslParameters = [...url.searchParams.entries()]
+    .filter(([name]) => name.toLowerCase().startsWith("ssl") || name.toLowerCase() === "uselibpqcompat");
+  const sslModes = sslParameters.filter(([name]) => name.toLowerCase() === "sslmode");
+  if (sslParameters.some(([name]) => name.toLowerCase() !== "sslmode") || sslModes.length > 1) {
+    throw new MigrationInputError(
+      "PostgreSQL URLs may not override TLS settings; remote connections require certificate-verified TLS.",
+      "DATABASE_TLS_CONFIG_INVALID",
+    );
+  }
+
+  const sslMode = sslModes[0]?.[1].toLowerCase();
+  const sslModeAllowed = isLoopback
+    ? sslMode === undefined || sslMode === "disable" || sslMode === "verify-full"
+    : sslMode === undefined || sslMode === "verify-full";
+  if (!sslModeAllowed) {
+    throw new MigrationInputError(
+      "PostgreSQL URLs may not override TLS settings; remote connections require certificate-verified TLS.",
+      "DATABASE_TLS_CONFIG_INVALID",
+    );
+  }
+
+  for (const [name] of sslModes) {
+    url.searchParams.delete(name);
+  }
+
+  const useTls = !isLoopback || sslMode === "verify-full";
+  return {
+    connectionString: url.toString(),
+    ssl: useTls ? { rejectUnauthorized: true } : false,
+  };
+}
+
 function safeErrorCode(code) {
   return typeof code === "string" && /^[A-Z0-9_]{1,32}$/.test(code)
     ? code

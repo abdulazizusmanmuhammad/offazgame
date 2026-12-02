@@ -9,12 +9,75 @@ import { PostgresSchemaMismatchError, verifyPostgresSchema } from "../src/postgr
 import {
   MIGRATION_TABLES,
   MigrationExecutionError,
+  createPostgresMigrationClientConfig,
   migrateSqliteToPostgres,
   openValidatedSqliteSource,
   writeVerificationReport,
 } from "../src/sqlitePostgresMigration.js";
 
 const SCHEMA_SQL = readFileSync(new URL("../migrations/postgres/001_initial_schema.sql", import.meta.url), "utf8");
+
+test("remote PostgreSQL migration connections always verify TLS certificates", () => {
+  const config = createPostgresMigrationClientConfig(
+    "postgresql://migration:synthetic-password@db.example.invalid:5432/offazgame",
+    true,
+  );
+  assert.deepEqual(config.ssl, { rejectUnauthorized: true });
+
+  const verifyFullConfig = createPostgresMigrationClientConfig(
+    "postgresql://migration:synthetic-password@db.example.invalid:5432/offazgame?sslmode=verify-full",
+    true,
+  );
+  assert.deepEqual(verifyFullConfig.ssl, { rejectUnauthorized: true });
+  assert.doesNotMatch(verifyFullConfig.connectionString, /sslmode/i);
+});
+
+test("remote PostgreSQL migration connections reject insecure or overriding TLS options", () => {
+  const unsafeModes = ["disable", "allow", "prefer", "require", "verify-ca", "no-verify"];
+  for (const mode of unsafeModes) {
+    assert.throws(
+      () => createPostgresMigrationClientConfig(
+        "postgresql://migration:synthetic-password@db.example.invalid:5432/offazgame?sslmode=" + mode,
+        true,
+      ),
+      { code: "DATABASE_TLS_CONFIG_INVALID" },
+    );
+  }
+
+  for (const tlsOption of ["ssl=false", "sslrootcert=%2Ftmp%2Fca.pem", "uselibpqcompat=true"]) {
+    assert.throws(
+      () => createPostgresMigrationClientConfig(
+        "postgresql://migration:synthetic-password@db.example.invalid:5432/offazgame?" + tlsOption,
+        true,
+      ),
+      { code: "DATABASE_TLS_CONFIG_INVALID" },
+    );
+  }
+
+  assert.throws(
+    () => createPostgresMigrationClientConfig(
+      "postgresql://migration:synthetic-password@db.example.invalid:5432/offazgame",
+      false,
+    ),
+    { code: "REMOTE_DESTINATION_BLOCKED" },
+  );
+});
+
+test("loopback PostgreSQL migration connections remain available for disposable testing", () => {
+  const config = createPostgresMigrationClientConfig(
+    "postgresql://migration:synthetic-password@127.0.0.1:5432/offazgame",
+    false,
+  );
+  assert.equal(config.ssl, false);
+
+  assert.throws(
+    () => createPostgresMigrationClientConfig(
+      "postgresql://migration:synthetic-password@localhost:5432/offazgame?sslmode=no-verify",
+      false,
+    ),
+    { code: "DATABASE_TLS_CONFIG_INVALID" },
+  );
+});
 
 function addFixtureData(database, extraPlayers = 0) {
   const addPlayer = database.prepare(`INSERT INTO players

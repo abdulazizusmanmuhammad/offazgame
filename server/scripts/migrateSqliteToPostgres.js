@@ -5,6 +5,7 @@ import { fileURLToPath } from "node:url";
 import {
   MigrationExecutionError,
   MigrationInputError,
+  createPostgresMigrationClientConfig,
   migrateSqliteToPostgres,
   openValidatedSqliteSource,
   writeVerificationReport,
@@ -38,35 +39,6 @@ function parseArguments(argv) {
 function printUsage() {
   console.log("Usage: npm run migrate:sqlite:postgres -- --sqlite <backup.sqlite> [--report <new-report.json>] [--allow-remote]");
   console.log("Requires OFFAZGAME_MIGRATION_DATABASE_URL. Remote destinations require --allow-remote.");
-}
-
-function readDestinationUrl(allowRemote) {
-  const value = process.env.OFFAZGAME_MIGRATION_DATABASE_URL;
-  if (!value) {
-    throw new MigrationInputError(
-      "Set OFFAZGAME_MIGRATION_DATABASE_URL explicitly before running the migration.",
-      "DATABASE_URL_REQUIRED",
-    );
-  }
-
-  let parsed;
-  try {
-    parsed = new URL(value);
-  } catch {
-    throw new MigrationInputError("The migration database URL is invalid.", "DATABASE_URL_INVALID");
-  }
-  if (!["postgres:", "postgresql:"].includes(parsed.protocol) || !parsed.hostname) {
-    throw new MigrationInputError("The migration database URL must use PostgreSQL.", "DATABASE_URL_INVALID");
-  }
-  const host = parsed.hostname.replace(/^\[|\]$/g, "").toLowerCase();
-  const isLoopback = host === "localhost" || host === "127.0.0.1" || host === "::1";
-  if (!isLoopback && !allowRemote) {
-    throw new MigrationInputError(
-      "Remote PostgreSQL destinations are disabled unless --allow-remote is explicitly supplied.",
-      "REMOTE_DESTINATION_BLOCKED",
-    );
-  }
-  return value;
 }
 
 function resolveReportPath(reportPath) {
@@ -112,7 +84,10 @@ async function main() {
     }
     reportPath = resolveReportPath(options.reportPath);
     ensureReportPathAvailable(reportPath);
-    const databaseUrl = readDestinationUrl(options.allowRemote);
+    const databaseConfig = createPostgresMigrationClientConfig(
+      process.env.OFFAZGAME_MIGRATION_DATABASE_URL,
+      options.allowRemote,
+    );
 
     sourceInfo = openValidatedSqliteSource(options.sqlitePath);
     let schemaSql;
@@ -122,7 +97,7 @@ async function main() {
       throw new MigrationInputError("The PostgreSQL schema migration file is unavailable.", "SCHEMA_FILE_UNAVAILABLE");
     }
 
-    client = new Client({ connectionString: databaseUrl });
+    client = new Client(databaseConfig);
     await client.connect();
     connected = true;
     const report = await migrateSqliteToPostgres({ sourceInfo, client, schemaSql });

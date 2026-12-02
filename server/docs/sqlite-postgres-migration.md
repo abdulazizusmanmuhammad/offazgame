@@ -9,6 +9,7 @@ This tool copies the 12 OFFAZGAME application tables from a SQLite backup into P
 - PostgreSQL schema creation and data inserts run inside one transaction. After `CREATE IF NOT EXISTS`, the tool compares the destination catalogs with an isolated reference schema for the migration SQL: tables, columns, primary/foreign/unique/check constraints, and indexes. A mismatch aborts before data insertion. Inserts use `ON CONFLICT DO NOTHING`; existing data is never updated or deleted. A retry is accepted only when schema, every row, and table counts verify exactly.
 - A verification failure rolls the transaction back. If a commit or rollback outcome cannot be confirmed, inspect the destination before retrying.
 - Remote PostgreSQL hosts are blocked unless `--allow-remote` is present. That switch is only a safety gate; it is not approval to migrate production or connect to Supabase.
+- Remote PostgreSQL connections always use TLS with certificate and hostname verification. Connection-string TLS overrides are rejected, except `sslmode=verify-full`, which is removed before the client is configured with explicit verification. For a local loopback disposable database, plaintext is allowed; insecure TLS modes are rejected.
 - Password salts/hashes, session token hashes, row values, and database URLs are not written to logs or verification reports.
 - `matches.details_json` remains text so its original serialized JSON is preserved exactly. SQLite integer timestamps and counters are mapped to PostgreSQL `BIGINT` without unit conversion.
 
