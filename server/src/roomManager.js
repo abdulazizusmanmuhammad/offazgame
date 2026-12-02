@@ -8,6 +8,8 @@ import {
 } from "node:crypto";
 import { gameCatalog } from "./gameCatalog.js";
 import { addCheckersRematchVote, applyCheckersMove, createCheckersState, finishCheckersByTimeout, offerCheckersDraw, refreshCheckersState, resignCheckers, respondCheckersDraw } from "./checkers.js";
+import { addBattleshipRematchVote, attackBattleship, createBattleshipState, expireBattleshipPlacement, placeBattleshipShip, randomizeBattleshipFleet, resetBattleshipFleet, resignBattleshipGame, serializeBattleshipState, setBattleshipReady, undoBattleshipPlacement } from "./battleship.js";
+import { createRacingState, forfeitRacingPlayer, normalizeRacingOptions, serializeRacingState, setRacingConnection, tickRacingGame, updateRacingInput } from "../../shared/racing.js";
 import { addRpsRematchVote, createRockPaperScissorsState, markRpsPlayerReady, normalizeRpsBestOf, serializeRockPaperScissorsState, startNextRpsRound, startRpsChoosing, submitRpsChoice } from "./rockPaperScissors.js";
 import {
   addChessRematchVote, applyChessMove, claimChessDraw, createChessState,
@@ -116,11 +118,12 @@ export class RoomManager extends EventEmitter {
     this.now = now;
     this.onMatchCompleted = onMatchCompleted;
     this.rollDie = rollDie;
+    this.racingTickMs = 50;
     this.rooms = new Map();
     this.socketMembership = new Map();
   }
 
-  createRoom(socketId, { playerName, gameId, accountId = null, avatarUrl = null, customization = {}, chessTimeControl = "blitz-5", chessIncrementMs = 0, rpsBestOf = 3 } = {}) {
+  createRoom(socketId, { playerName, gameId, accountId = null, avatarUrl = null, customization = {}, chessTimeControl = "blitz-5", chessIncrementMs = 0, rpsBestOf = 3, raceTrack = "city-circuit", raceLaps = 3, raceCollisions = true, raceNitro = true } = {}) {
     this.assertSocketIsAvailable(socketId);
     const name = normalizePlayerName(playerName);
     const game = typeof gameId === "string" && Object.hasOwn(gameCatalog, gameId)
@@ -155,6 +158,14 @@ export class RoomManager extends EventEmitter {
       try { rpsFormat = normalizeRpsBestOf(rpsBestOf); }
       catch (error) { throw new RoomError("INVALID_RPS_FORMAT", error.message); }
     }
+    let racingOptions = null;
+    if (gameId === "car-racing") {
+      try {
+        racingOptions = normalizeRacingOptions({ trackId: raceTrack, laps: raceLaps, collisionsEnabled: raceCollisions, nitroEnabled: raceNitro });
+      } catch (error) {
+        throw new RoomError("INVALID_RACING_OPTIONS", error.message);
+      }
+    }
     const { player, resumeToken } = this.createPlayer(name, socketId, accountId, avatarUrl, customization);
     const room = {
       code,
@@ -170,6 +181,7 @@ export class RoomManager extends EventEmitter {
       game: null,
       chessOptions: chessControl ? { timeControl: chessControl.id, incrementMs: chessControl.incrementMs } : null,
       rpsOptions: rpsFormat ? { bestOf: rpsFormat } : null,
+      racingOptions,
     };
 
     this.rooms.set(code, room);
@@ -225,6 +237,9 @@ export class RoomManager extends EventEmitter {
       throw new RoomError("SESSION_EXPIRED", "This room session expired. Join the room again.");
     }
 
+    if (player.reconnectExpired && room.gameId === "car-racing") {
+      throw new RoomError("SESSION_EXPIRED", "This racer has already left the active race.");
+    }
     if (player.reconnectTimer) {
       this.cancelTimeout(player.reconnectTimer);
       player.reconnectTimer = null;
@@ -272,6 +287,10 @@ export class RoomManager extends EventEmitter {
         `At least ${room.minPlayers} connected players are required to start.`,
       );
     }
+    const racingPlayers = connectedPlayers.filter((player) => player.racingReady);
+    if (room.gameId === "car-racing" && (racingPlayers.length < room.minPlayers || racingPlayers.length !== connectedPlayers.length)) {
+      throw new RoomError("RACERS_NOT_READY", "At least two connected players must be ready, and every connected player must be ready.");
+    }
 
     room.status = "started";
     room.startedAt = this.now();
@@ -301,7 +320,15 @@ export class RoomManager extends EventEmitter {
     if (room.gameId === "rock-paper-scissors") {
       room.game = createRockPaperScissorsState(connectedPlayers, { ...room.rpsOptions, now: this.now() });
     }
-    const view = this.serializeRoom(room);
+    if (room.gameId === "battleship") {
+      room.game = createBattleshipState(connectedPlayers, { now: this.now() });
+      this.scheduleBattleshipPlacement(room);
+    }
+    if (room.gameId === "car-racing") {
+      room.game = createRacingState(racingPlayers, room.racingOptions, this.now());
+      this.scheduleRacingTick(room);
+    }
+    const view = this.serializeRoom(room, membership.playerId);
     this.notifyRoomUpdated(code);
     this.emit("gameStarted", { roomCode: code, room: view });
     return view;
@@ -537,6 +564,135 @@ export class RoomManager extends EventEmitter {
     return view;
   }
 
+  moveBattleship(socketId, payload = {}) {
+    const code = normalizeRoomCode(payload.roomCode, this.codeLength);
+    const membership = this.socketMembership.get(socketId);
+    if (!membership || membership.roomCode !== code) throw new RoomError("NOT_IN_ROOM", "Join this room before playing Battleship.");
+    const room = this.rooms.get(code);
+    if (!room) throw new RoomError("ROOM_NOT_FOUND", "Room not found or expired.");
+    if (room.gameId !== "battleship" || !room.game || room.status !== "started") {
+      throw new RoomError("GAME_NOT_SUPPORTED", "Battleship actions are not available in this room.");
+    }
+    if (room.game.phase === "placement" && this.now() >= room.game.placementDeadlineAt) {
+      room.game = expireBattleshipPlacement(room.game, this.now());
+      this.clearBattleshipPlacement(room);
+      this.notifyRoomUpdated(code);
+      return this.serializeRoom(room, membership.playerId);
+    }
+
+    let result;
+    if (payload.action === "place") result = placeBattleshipShip(room.game, membership.playerId, payload);
+    else if (payload.action === "randomize") result = randomizeBattleshipFleet(room.game, membership.playerId);
+    else if (payload.action === "reset") result = resetBattleshipFleet(room.game, membership.playerId);
+    else if (payload.action === "undo") result = undoBattleshipPlacement(room.game, membership.playerId);
+    else if (payload.action === "ready") result = setBattleshipReady(room.game, membership.playerId, true, this.now());
+    else if (payload.action === "unready") result = setBattleshipReady(room.game, membership.playerId, false, this.now());
+    else if (payload.action === "attack") result = attackBattleship(room.game, membership.playerId, payload.coordinate, this.now());
+    else if (payload.action === "resign") result = resignBattleshipGame(room.game, membership.playerId, this.now());
+    else throw new RoomError("INVALID_ACTION", "Choose a valid Battleship action.");
+    if (!result.ok) throw new RoomError(result.code, result.message);
+
+    room.game = result.game;
+    if (room.game.phase !== "placement") this.clearBattleshipPlacement(room);
+    if (room.game.status === "won") this.recordCompletedMatch(room, room.game);
+    const view = this.serializeRoom(room, membership.playerId);
+    this.notifyRoomUpdated(code);
+    return view;
+  }
+
+  clearBattleshipPlacement(room) {
+    if (room.battleshipPlacementTimer) this.cancelTimeout(room.battleshipPlacementTimer);
+    room.battleshipPlacementTimer = null;
+    room.battleshipPlacementGeneration = (room.battleshipPlacementGeneration ?? 0) + 1;
+  }
+
+  scheduleBattleshipPlacement(room) {
+    this.clearBattleshipPlacement(room);
+    if (room.gameId !== "battleship" || room.game?.status !== "playing" || room.game.phase !== "placement") return;
+    const generation = room.battleshipPlacementGeneration;
+    room.battleshipPlacementTimer = this.scheduleTimeout(() => {
+      if (room.battleshipPlacementGeneration !== generation || room.game?.phase !== "placement") return;
+      room.battleshipPlacementTimer = null;
+      room.game = expireBattleshipPlacement(room.game, this.now());
+      this.notifyRoomUpdated(room.code);
+    }, Math.max(0, room.game.placementDeadlineAt - this.now()));
+    room.battleshipPlacementTimer?.unref?.();
+  }
+
+  configureRacingRoom(socketId, { roomCode, trackId, laps, collisionsEnabled, nitroEnabled } = {}) {
+    const code = normalizeRoomCode(roomCode, this.codeLength);
+    const membership = this.socketMembership.get(socketId);
+    const room = this.rooms.get(code);
+    if (!membership || membership.roomCode !== code) throw new RoomError("NOT_IN_ROOM", "Join this room before changing race settings.");
+    if (!room || room.gameId !== "car-racing" || room.status !== "waiting") throw new RoomError("GAME_NOT_SUPPORTED", "Race settings are locked after the race starts.");
+    if (membership.playerId !== room.hostPlayerId) throw new RoomError("NOT_HOST", "Only the host can change race settings.");
+    try {
+      room.racingOptions = normalizeRacingOptions({
+        trackId: trackId ?? room.racingOptions.trackId,
+        laps: laps ?? room.racingOptions.laps,
+        collisionsEnabled: collisionsEnabled ?? room.racingOptions.collisionsEnabled,
+        nitroEnabled: nitroEnabled ?? room.racingOptions.nitroEnabled,
+      });
+    } catch (error) {
+      throw new RoomError("INVALID_RACING_OPTIONS", error.message);
+    }
+    this.notifyRoomUpdated(code);
+    return this.serializeRoom(room, membership.playerId);
+  }
+
+  setRacingReady(socketId, { roomCode, ready } = {}) {
+    const code = normalizeRoomCode(roomCode, this.codeLength);
+    const membership = this.socketMembership.get(socketId);
+    const room = this.rooms.get(code);
+    if (!membership || membership.roomCode !== code) throw new RoomError("NOT_IN_ROOM", "Join this room before changing ready status.");
+    if (!room || room.gameId !== "car-racing" || room.status !== "waiting") throw new RoomError("GAME_NOT_SUPPORTED", "Ready status is only available in a waiting race lobby.");
+    if (typeof ready !== "boolean") throw new RoomError("INVALID_READY_STATUS", "Ready status must be true or false.");
+    room.players.get(membership.playerId).racingReady = ready;
+    this.notifyRoomUpdated(code);
+    return this.serializeRoom(room, membership.playerId);
+  }
+
+  scheduleRacingTick(room) {
+    this.clearRacingTick(room);
+    const matchId = room.matchId;
+    room.racingTimer = this.scheduleTimeout(() => {
+      room.racingTimer = null;
+      if (this.rooms.get(room.code) !== room || room.matchId !== matchId || !room.game) return;
+      for (const runner of room.game.players) {
+        const player = room.players.get(runner.playerId);
+        if (player) setRacingConnection(room.game, runner.playerId, player.connected, this.now());
+      }
+      room.game = tickRacingGame(room.game, this.now());
+      if (room.game.status === "won") {
+        this.clearRacingTick(room);
+        this.recordCompletedMatch(room, room.game);
+      }
+      this.notifyRoomUpdated(room.code);
+      if (["countdown", "racing"].includes(room.game.status)) this.scheduleRacingTick(room);
+    }, this.racingTickMs);
+    room.racingTimer?.unref?.();
+  }
+
+  clearRacingTick(room) {
+    if (!room?.racingTimer) return;
+    this.cancelTimeout(room.racingTimer);
+    room.racingTimer = null;
+  }
+
+  updateRacingControl(socketId, { roomCode, input } = {}) {
+    const code = normalizeRoomCode(roomCode, this.codeLength);
+    const membership = this.socketMembership.get(socketId);
+    const room = this.rooms.get(code);
+    if (!membership || membership.roomCode !== code) throw new RoomError("NOT_IN_ROOM", "Join this room before controlling a car.");
+    if (!room || room.gameId !== "car-racing" || room.status !== "started" || !room.game) throw new RoomError("GAME_NOT_SUPPORTED", "Car controls are not available in this room.");
+    try {
+      updateRacingInput(room.game, membership.playerId, input, this.now());
+    } catch (error) {
+      throw new RoomError("INVALID_RACE_INPUT", error.message);
+    }
+    return this.serializeRoom(room, membership.playerId);
+  }
+
   moveGame(socketId, payload = {}) {
     const code = normalizeRoomCode(payload.roomCode, this.codeLength);
     const membership = this.socketMembership.get(socketId);
@@ -546,6 +702,8 @@ export class RoomManager extends EventEmitter {
 
     const room = this.rooms.get(code);
     if (!room) throw new RoomError("ROOM_NOT_FOUND", "Room not found or expired.");
+    if (room.gameId === "battleship") return this.moveBattleship(socketId, payload);
+    if (room.gameId === "car-racing" && payload.action === "control") return this.updateRacingControl(socketId, payload);
     if (room.gameId === "chess") return this.moveChess(socketId, payload);
     if (room.gameId === "checkers") return this.moveCheckers(socketId, payload);
     if (room.gameId === "rock-paper-scissors") return this.moveRockPaperScissors(socketId, payload);
@@ -759,6 +917,24 @@ export class RoomManager extends EventEmitter {
 
     const room = this.rooms.get(code);
     if (!room) throw new RoomError("ROOM_NOT_FOUND", "Room not found or expired.");
+    if (room.gameId === "car-racing") {
+      if (!room.game || !["won", "abandoned"].includes(room.game.status)) throw new RoomError("GAME_NOT_FINISHED", "Finish the race before requesting a rematch.");
+      if (room.game.rematchVotes.includes(membership.playerId)) throw new RoomError("ALREADY_VOTED", "You already requested a rematch.");
+      room.game = { ...room.game, rematchVotes: [...room.game.rematchVotes, membership.playerId] };
+      this.startRematchIfReady(room);
+      const view = this.serializeRoom(room);
+      this.notifyRoomUpdated(code);
+      return view;
+    }
+    if (room.gameId === "battleship") {
+      const result = addBattleshipRematchVote(room.game, membership.playerId);
+      if (!result.ok) throw new RoomError(result.code, result.message);
+      room.game = result.game;
+      this.startRematchIfReady(room);
+      const view = this.serializeRoom(room, membership.playerId);
+      this.notifyRoomUpdated(code);
+      return view;
+    }
     if (room.gameId === "checkers") {
       const result = addCheckersRematchVote(room.game, membership.playerId);
       if (!result.ok) throw new RoomError(result.code, result.message);
@@ -831,6 +1007,7 @@ export class RoomManager extends EventEmitter {
     if (!room) throw new RoomError("ROOM_NOT_FOUND", "Room not found or expired.");
     if (room.gameId === "ludo") return this.surrenderLudo(socketId, { roomCode: code });
     if (room.gameId === "chess") return this.moveChess(socketId, { roomCode: code, action: "resign" });
+    if (room.gameId === "battleship") return this.moveBattleship(socketId, { roomCode: code, action: "resign" });
     if (room.gameId === "snake-and-ladders") {
       if (!room.game || room.status !== "started") {
         throw new RoomError("GAME_NOT_SUPPORTED", "Surrender is not available for this game.");
@@ -892,6 +1069,12 @@ export class RoomManager extends EventEmitter {
     return room ? this.serializeRoom(room) : null;
   }
 
+  getRoomForPlayer(roomCode, playerId) {
+    const room = this.rooms.get(roomCode);
+    if (!room || !room.players.has(playerId)) return null;
+    return this.serializeRoom(room, playerId);
+  }
+
   getRoomForSocket(socketId) {
     const membership = this.socketMembership.get(socketId);
     if (!membership) return null;
@@ -942,7 +1125,12 @@ export class RoomManager extends EventEmitter {
 
   notifyRoomUpdated(roomCode) {
     const room = this.rooms.get(roomCode);
-    if (room) this.emit("roomUpdated", { roomCode, room: this.serializeRoom(room) });
+    if (!room) return;
+    const playerUpdates = room.gameId === "battleship"
+      ? [...room.players.values()].filter((player) => player.connected && player.socketId)
+        .map((player) => ({ socketId: player.socketId, room: this.serializeRoom(room, player.id) }))
+      : [];
+    this.emit("roomUpdated", { roomCode, room: this.serializeRoom(room), playerUpdates });
   }
 
   updatePlayerCustomization(accountId, customization) {
@@ -977,6 +1165,8 @@ export class RoomManager extends EventEmitter {
         connected: true,
         disconnectedAt: null,
         reconnectTimer: null,
+        reconnectExpired: false,
+        racingReady: false,
         joinedAt: this.now(),
       },
     };
@@ -985,11 +1175,11 @@ export class RoomManager extends EventEmitter {
   recordCompletedMatch(room, game) {
     if (room.matchRecorded || !["won", "draw"].includes(game.status)) return;
     const roomPlayers = game.players.map((gamePlayer) => room.players.get(gamePlayer.playerId));
-    const accountIds = roomPlayers.map((player) => player?.accountId ?? null);
+    const accountIds = roomPlayers.map((player, index) => player?.accountId ?? (room.gameId === "car-racing" ? game.players[index]?.accountId ?? null : null));
     if (accountIds.some((id) => !id) || new Set(accountIds).size !== accountIds.length) return;
 
     const participants = game.players.map((gamePlayer) => ({
-      playerId: room.players.get(gamePlayer.playerId).accountId,
+      playerId: room.players.get(gamePlayer.playerId)?.accountId ?? gamePlayer.accountId,
       outcome: game.status === "draw"
         ? "draw"
         : game.winnerPlayerId === gamePlayer.playerId ? "win" : "loss",
@@ -1001,7 +1191,19 @@ export class RoomManager extends EventEmitter {
         finishedAt: this.now(),
         status: game.status,
         participants,
-        details: room.gameId === "rock-paper-scissors" ? {
+        details: room.gameId === "car-racing" ? {
+        trackId: game.trackId,
+        laps: game.laps,
+        collisionsEnabled: game.collisionsEnabled,
+        nitroEnabled: game.nitroEnabled,
+        durationMs: game.startedAt === null ? 0 : game.finishedAt - game.startedAt,
+        results: game.players.map((runner) => ({
+          playerId: runner.accountId ?? room.players.get(runner.playerId)?.accountId ?? null,
+          position: runner.finishPosition,
+          finishedAt: runner.finishedAt,
+          dnf: runner.dnf,
+        })),
+      } : room.gameId === "rock-paper-scissors" ? {
           bestOf: game.bestOf,
           scores: Object.fromEntries(game.players.map(({ playerId }) => [room.players.get(playerId).accountId, game.scores[playerId]])),
           rounds: game.roundHistory.map((round) => ({
@@ -1010,6 +1212,10 @@ export class RoomManager extends EventEmitter {
             winnerPlayerId: round.winnerPlayerId ? room.players.get(round.winnerPlayerId).accountId : null,
             choices: Object.fromEntries(game.players.map(({ playerId }) => [room.players.get(playerId).accountId, round.choices[playerId]])),
           })),
+        } : room.gameId === "battleship" ? {
+          durationMs: game.battleStartedAt === null ? 0 : game.finishedAt - game.battleStartedAt,
+          players: Object.fromEntries(game.players.map(({ playerId }) => [room.players.get(playerId).accountId, { ...game.statistics[playerId] }])),
+          attacks: game.attackHistory.length,
         } : {},
       });
       room.matchRecorded = true;
@@ -1031,7 +1237,7 @@ export class RoomManager extends EventEmitter {
 
   makeSession(room, player, resumeToken) {
     return {
-      room: this.serializeRoom(room),
+      room: this.serializeRoom(room, player.id),
       session: {
         roomCode: room.code,
         playerId: player.id,
@@ -1041,8 +1247,12 @@ export class RoomManager extends EventEmitter {
     };
   }
 
-  serializeRoom(room) {
-    const game = room.gameId === "checkers" && room.game
+  serializeRoom(room, viewerPlayerId = null) {
+    const game = room.gameId === "car-racing" && room.game
+      ? serializeRacingState(room.game, this.now())
+      : room.gameId === "battleship" && room.game
+      ? serializeBattleshipState(room.game, viewerPlayerId, this.now())
+      : room.gameId === "checkers" && room.game
       ? refreshCheckersState(room.game, this.now())
       : room.gameId === "rock-paper-scissors" && room.game
       ? serializeRockPaperScissorsState(room.game, this.now())
@@ -1062,6 +1272,7 @@ export class RoomManager extends EventEmitter {
       hostPlayerId: room.hostPlayerId,
       status: room.status,
       startedAt: room.startedAt,
+      raceOptions: room.racingOptions,
       game,
       players: [...room.players.values()].map((player) => ({
         id: player.id,
@@ -1070,6 +1281,7 @@ export class RoomManager extends EventEmitter {
         customization: player.customization ?? {},
         isHost: player.id === room.hostPlayerId,
         status: player.connected ? "connected" : "reconnecting",
+        ...(room.gameId === "car-racing" ? { isReady: Boolean(player.racingReady) } : {}),
       })),
     };
   }
@@ -1078,6 +1290,12 @@ export class RoomManager extends EventEmitter {
     const room = this.rooms.get(roomCode);
     const player = room?.players.get(playerId);
     if (!room || !player || player.connected) return;
+    if (room.gameId === "car-racing" && ["countdown", "racing"].includes(room.game?.status)) {
+      player.reconnectTimer = null;
+      player.reconnectExpired = true;
+      this.removePlayer(roomCode, playerId);
+      return;
+    }
     this.removePlayer(roomCode, playerId);
   }
 
@@ -1085,6 +1303,31 @@ export class RoomManager extends EventEmitter {
     const room = this.rooms.get(roomCode);
     const player = room?.players.get(playerId);
     if (!room || !player) return;
+
+    if (room.gameId === "car-racing" && ["countdown", "racing"].includes(room.game?.status)) {
+      if (player.reconnectTimer) this.cancelTimeout(player.reconnectTimer);
+      player.reconnectTimer = null;
+      player.connected = false;
+      player.socketId = null;
+      player.disconnectedAt = this.now();
+      player.reconnectExpired = true;
+      room.game = forfeitRacingPlayer(room.game, playerId, this.now());
+      if (player.socketId) this.socketMembership.delete(player.socketId);
+      room.players.delete(playerId);
+      if (room.hostPlayerId === playerId) room.hostPlayerId = [...room.players.values()].find((candidate) => candidate.connected)?.id ?? null;
+      if (room.game.status === "won") {
+        this.clearRacingTick(room);
+        this.recordCompletedMatch(room, room.game);
+      }
+      if (room.players.size === 0) {
+        this.clearRacingTick(room);
+        this.rooms.delete(roomCode);
+        this.emit("roomClosed", { roomCode });
+        return;
+      }
+      this.notifyRoomUpdated(roomCode);
+      return;
+    }
 
     if (player.reconnectTimer) {
       this.cancelTimeout(player.reconnectTimer);
@@ -1096,6 +1339,8 @@ export class RoomManager extends EventEmitter {
     this.clearChessClock(room);
     this.clearCheckersClock(room);
     this.clearRpsTimer(room);
+    this.clearBattleshipPlacement(room);
+    this.clearRacingTick(room);
 
     if (room.poolShotTimer) {
       this.cancelTimeout(room.poolShotTimer);
@@ -1106,7 +1351,9 @@ export class RoomManager extends EventEmitter {
       room.snakesAndLaddersTimer = null;
     }
 
-    if (["8-ball-pool", "snake-and-ladders"].includes(room.gameId) && room.game?.status === "won") {
+    if (room.gameId === "car-racing" && ["won", "abandoned"].includes(room.game?.status)) {
+      room.game = { ...room.game, phase: "finished" };
+    } else if (["8-ball-pool", "snake-and-ladders"].includes(room.gameId) && room.game?.status === "won") {
       room.game = { ...room.game, phase: "finished", pendingTransition: null, animationEndsAt: null };
     } else if (room.game && room.game.status !== "abandoned") {
       room.game = {
@@ -1138,16 +1385,24 @@ export class RoomManager extends EventEmitter {
     const game = room.game;
     if (!game || !game.rematchVotes.length) return false;
 
-    const gamePlayers = game.players.map(({ playerId }) => room.players.get(playerId));
-    if (gamePlayers.some((player) => !player)) return false;
-    if (
-      gamePlayers.some((player) => !player?.connected)
-      || !game.players.every(({ playerId }) => game.rematchVotes.includes(playerId))
-    ) {
-      return false;
-    }
+    const allGamePlayers = game.players.map(({ playerId }) => room.players.get(playerId));
+    const gamePlayers = room.gameId === "car-racing" ? allGamePlayers.filter(Boolean) : allGamePlayers;
+    if (room.gameId === "car-racing") {
+      if (gamePlayers.length < 2 || gamePlayers.some((player) => !player.connected)
+        || !gamePlayers.every((player) => game.rematchVotes.includes(player.id))) return false;
+    } else if (gamePlayers.some((player) => !player) || gamePlayers.some((player) => !player?.connected)
+      || !game.players.every(({ playerId }) => game.rematchVotes.includes(playerId))) return false;
 
-    if (room.gameId === "checkers") {
+    if (room.gameId === "car-racing") {
+      this.clearRacingTick(room);
+      room.startedAt = this.now();
+      room.game = createRacingState(gamePlayers, room.racingOptions, room.startedAt);
+      this.scheduleRacingTick(room);
+    } else if (room.gameId === "battleship") {
+      room.game = createBattleshipState(gamePlayers, { now: this.now() });
+      room.startedAt = this.now();
+      this.scheduleBattleshipPlacement(room);
+    } else if (room.gameId === "checkers") {
       room.game = createCheckersState([gamePlayers[1], gamePlayers[0]], { now: this.now() });
       room.startedAt = this.now();
       this.scheduleCheckersClock(room);

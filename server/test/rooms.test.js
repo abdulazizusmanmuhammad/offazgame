@@ -1,4 +1,4 @@
-﻿import assert from "node:assert/strict";
+import assert from "node:assert/strict";
 import { once } from "node:events";
 import test from "node:test";
 import { io as createClient } from "socket.io-client";
@@ -715,3 +715,78 @@ test("Checkers quick matchmaking pairs players and supports cancellation", async
 });
 
 
+
+
+test("Battleship room isolates secret fleets, validates setup and attacks, and records rewards once", async () => {
+  const harness = await startHarness();
+  try {
+    const host = await harness.connect();
+    const guest = await harness.connect();
+    const hostAccount = await request(host, "auth:register", { username: "FleetCaptain", password: "secure battleship password" });
+    const guestAccount = await request(guest, "auth:register", { username: "FleetAdmiral", password: "secure battleship password" });
+    const created = await request(host, "room:create", { playerName: "FleetCaptain", gameId: "battleship", authToken: hostAccount.token });
+    const joined = await request(guest, "room:join", { playerName: "FleetAdmiral", roomCode: created.room.code, authToken: guestAccount.token });
+    const started = await request(host, "room:start", { roomCode: created.room.code });
+    assert.equal(started.room.game.phase, "placement");
+    assert.equal(started.room.game.ownFleet.length, 5);
+    assert.equal(started.room.game.ownFleet.every((ship) => ship.cells === null), true);
+
+    const guestUpdate = waitForRoom(guest, (room) => room.game?.players.find(({ playerId }) => playerId === started.room.players[0].id)?.placedShips === 5);
+    const placed = await request(host, "game:move", { roomCode: created.room.code, action: "randomize" });
+    assert.equal(placed.room.game.ownFleet.reduce((sum, ship) => sum + ship.cells.length, 0), 17);
+    const guestView = await guestUpdate;
+    assert.equal(guestView.game.ownFleet.every((ship) => ship.cells === null), true);
+    assert.equal("fleets" in guestView.game, false);
+    assert.equal("cells" in guestView.game.players[0], false);
+
+    await request(host, "game:move", { roomCode: created.room.code, action: "ready" });
+    const hostPrivateUpdate = waitForRoom(host, (room) => room.game?.players.find(({ playerId }) => playerId === joined.session.playerId)?.ready);
+    await request(guest, "game:move", { roomCode: created.room.code, action: "randomize" });
+    const guestReady = await request(guest, "game:move", { roomCode: created.room.code, action: "ready" });
+    assert.equal(guestReady.room.game.phase, "battle");
+    assert.equal(guestReady.room.game.ownFleet.some((ship) => ship.cells.length), true);
+    const hostPrivateView = await hostPrivateUpdate;
+    assert.deepEqual(hostPrivateView.game.ownFleet.map((ship) => ship.cells), placed.room.game.ownFleet.map((ship) => ship.cells));
+    assert.equal("cells" in hostPrivateView.game.players.find(({ playerId }) => playerId === joined.session.playerId), false);
+
+    const attacked = await request(host, "game:move", { roomCode: created.room.code, action: "attack", coordinate: 0 });
+    assert.equal(attacked.ok, true);
+    assert.equal(attacked.room.game.ownFleet.some((ship) => ship.cells.length), true);
+    assert.equal("fleets" in attacked.room.game, false);
+    const loserView = await request(guest, "game:surrender", { roomCode: created.room.code });
+    assert.equal(loserView.room.game.status, "won");
+    assert.equal(loserView.room.game.winnerPlayerId, created.session.playerId);
+    assert.equal(harness.service.playerStore.getWallet(hostAccount.player.id).balance, 50);
+    assert.equal(harness.service.playerStore.getWallet(guestAccount.player.id).balance, 0);
+    const history = harness.service.playerStore.getRecentMatches(hostAccount.player.id);
+    assert.equal(history[0].gameId, "battleship");
+    assert.equal(history[0].details.attacks, 1);
+    assert.equal(harness.service.playerStore.getLeaderboard({ gameId: "battleship" }).entries.length, 2);
+    const firstVote = await request(host, "game:rematch", { roomCode: created.room.code });
+    assert.equal(firstVote.room.game.rematchVotes.length, 1);
+    const rematch = await request(guest, "game:rematch", { roomCode: created.room.code });
+    assert.equal(rematch.room.game.phase, "placement");
+    assert.equal(rematch.room.game.ownFleet.every((ship) => ship.cells === null), true);
+  } finally {
+    await harness.close();
+  }
+});
+
+test("Battleship quick matchmaking pairs players and supports cancellation", async () => {
+  const harness = await startHarness();
+  try {
+    const first = await harness.connect();
+    const second = await harness.connect();
+    assert.equal((await request(first, "battleship:matchmaking:join", { playerName: "FleetOne" })).queued, true);
+    const matched = await request(second, "battleship:matchmaking:join", { playerName: "FleetTwo" });
+    assert.equal(matched.queued, false);
+    assert.equal(matched.room.gameId, "battleship");
+    assert.equal(matched.room.game.phase, "placement");
+    assert.equal(matched.room.game.ownFleet.length, 5);
+    const third = await harness.connect();
+    assert.equal((await request(third, "battleship:matchmaking:join", { playerName: "FleetThree" })).queued, true);
+    assert.equal((await request(third, "battleship:matchmaking:cancel", {})).cancelled, true);
+  } finally {
+    await harness.close();
+  }
+});

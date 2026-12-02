@@ -11,6 +11,8 @@ import SnakesAndLadders from "./SnakesAndLadders.jsx";
 import EightBallPool from "./EightBallPool.jsx";
 import ChessGame from "./ChessGame.jsx";
 import CheckersGame from "./CheckersGame.jsx";
+import BattleshipGame from "./BattleshipGame.jsx";
+import CarRacing from "./CarRacing.jsx";
 import RockPaperScissors from "./RockPaperScissors.jsx";
 import LoadingIndicator from "./LoadingIndicator.jsx";
 import AccountPanel, { PlayerAvatar } from "./AccountPanel.jsx";
@@ -46,6 +48,8 @@ const playableGameIds = new Set([
   "rock-paper-scissors",
   "chess",
   "checkers",
+  "battleship",
+  "car-racing",
 ]);
 
 const playableGames = games.filter((game) => playableGameIds.has(game.id));
@@ -100,6 +104,10 @@ function App() {
   const [chessQueueBusy, setChessQueueBusy] = useState(false);
   const [checkersQueueWaiting, setCheckersQueueWaiting] = useState(false);
   const [checkersQueueBusy, setCheckersQueueBusy] = useState(false);
+  const [battleshipQueueWaiting, setBattleshipQueueWaiting] = useState(false);
+  const [battleshipQueueBusy, setBattleshipQueueBusy] = useState(false);
+  const [racingQueueWaiting, setRacingQueueWaiting] = useState(false);
+  const [racingQueueBusy, setRacingQueueBusy] = useState(false);
   const [rpsQueueWaiting, setRpsQueueWaiting] = useState(false);
   const [rpsQueueBusy, setRpsQueueBusy] = useState(false);
   const [poolQueueWaiting, setPoolQueueWaiting] = useState(false);
@@ -302,6 +310,28 @@ function App() {
       setActiveSection("multiplayer");
     };
 
+    const onBattleshipMatchFound = ({ room: foundRoom, session: foundSession }) => {
+      if (!foundRoom || !foundSession) return;
+      setBattleshipQueueWaiting(false);
+      setBattleshipQueueBusy(false);
+      try { sessionStorage.setItem(SESSION_STORAGE_KEY, JSON.stringify(foundSession)); } catch { /* The match continues without saved session storage. */ }
+      sessionRef.current = foundSession;
+      setSession(foundSession);
+      setRoom(foundRoom);
+      setActiveSection("multiplayer");
+    };
+
+    const onRacingMatchFound = ({ room: foundRoom, session: foundSession }) => {
+      if (!foundRoom || !foundSession) return;
+      setRacingQueueWaiting(false);
+      setRacingQueueBusy(false);
+      try { sessionStorage.setItem(SESSION_STORAGE_KEY, JSON.stringify(foundSession)); } catch { /* The active race does not depend on saved storage. */ }
+      sessionRef.current = foundSession;
+      setSession(foundSession);
+      setRoom(foundRoom);
+      setActiveSection("multiplayer");
+    };
+
     const onRpsMatchFound = ({ room: foundRoom, session: foundSession }) => {
       if (!foundRoom || !foundSession) return;
       setRpsQueueWaiting(false);
@@ -355,6 +385,8 @@ function App() {
     socket.on("pool:matchmaking:found", onPoolMatchFound);
     socket.on("rps:matchmaking:found", onRpsMatchFound);
     socket.on("checkers:matchmaking:found", onCheckersMatchFound);
+    socket.on("battleship:matchmaking:found", onBattleshipMatchFound);
+    socket.on("racing:matchmaking:found", onRacingMatchFound);
     socket.on("chess:matchmaking:found", onChessMatchFound);
     socket.on("snakes:matchmaking:found", onSnakesMatchFound);
     socket.connect();
@@ -379,6 +411,8 @@ function App() {
       socket.off("pool:matchmaking:found", onPoolMatchFound);
       socket.off("rps:matchmaking:found", onRpsMatchFound);
       socket.off("checkers:matchmaking:found", onCheckersMatchFound);
+      socket.off("battleship:matchmaking:found", onBattleshipMatchFound);
+      socket.off("racing:matchmaking:found", onRacingMatchFound);
       socket.off("chess:matchmaking:found", onChessMatchFound);
       socket.off("snakes:matchmaking:found", onSnakesMatchFound);
       socket.disconnect();
@@ -547,6 +581,40 @@ function App() {
     }
   };
 
+  const configureRacingRoom = async (options) => {
+    if (!room) return;
+    setRoomError("");
+    try {
+      const response = await requestRoomEvent("racing:configure", { roomCode: room.code, ...options });
+      setRoom(response.room);
+    } catch (error) { setRoomError(error.message); }
+  };
+
+  const setRacingReady = async (ready) => {
+    if (!room) return;
+    setRoomError("");
+    try {
+      const response = await requestRoomEvent("racing:ready", { roomCode: room.code, ready });
+      setRoom(response.room);
+    } catch (error) { setRoomError(error.message); }
+  };
+
+  const sendRacingInput = async (input) => {
+    if (!room) return;
+    try {
+      await requestRoomEvent("game:move", { roomCode: room.code, action: "control", input });
+    } catch (error) { setRoomError(error.message); }
+  };
+
+  const requestRacingRematch = async () => {
+    if (!room) return;
+    setRoomError("");
+    try {
+      const response = await requestRoomEvent("game:rematch", { roomCode: room.code });
+      setRoom(response.room);
+    } catch (error) { setRoomError(error.message); }
+  };
+
   const playTicTacToeMove = async (index) => {
     if (!room) return;
     setRoomError("");
@@ -556,6 +624,24 @@ function App() {
     } catch (error) {
       setRoomError(error.message);
     }
+  };
+
+  const playBattleshipAction = async (action, move = {}) => {
+    if (!room) return;
+    setRoomError("");
+    try {
+      const response = await requestRoomEvent("game:move", { roomCode: room.code, action, ...move });
+      setRoom(response.room);
+    } catch (error) { setRoomError(error.message); throw error; }
+  };
+
+  const requestBattleshipRematch = async () => {
+    if (!room) return;
+    setRoomError("");
+    try {
+      const response = await requestRoomEvent("game:rematch", { roomCode: room.code });
+      setRoom(response.room);
+    } catch (error) { setRoomError(error.message); throw error; }
   };
 
   const playCheckersAction = async (action, move = {}) => {
@@ -812,6 +898,38 @@ function App() {
     setCheckersQueueWaiting(false);
   };
 
+  const joinBattleshipMatchmaking = async () => {
+    setRoomError("");
+    setBattleshipQueueBusy(true);
+    try {
+      const response = await requestRoomEvent("battleship:matchmaking:join", { playerName: account?.username ?? playerName });
+      if (response.queued) setBattleshipQueueWaiting(true);
+      else { rememberSession(response.session, response.room); setBattleshipQueueWaiting(false); }
+    } catch (error) { setRoomError(error.message); setBattleshipQueueWaiting(false); }
+    finally { setBattleshipQueueBusy(false); setActiveSection("multiplayer"); }
+  };
+
+  const cancelBattleshipMatchmaking = async () => {
+    try { await requestRoomEvent("battleship:matchmaking:cancel", {}); } catch (error) { setRoomError(error.message); }
+    setBattleshipQueueWaiting(false);
+  };
+
+  const joinRacingMatchmaking = async () => {
+    setRoomError("");
+    setRacingQueueBusy(true);
+    try {
+      const response = await requestRoomEvent("racing:matchmaking:join", { playerName: account?.username ?? playerName });
+      if (response.queued) setRacingQueueWaiting(true);
+      else { rememberSession(response.session, response.room); setRacingQueueWaiting(false); }
+    } catch (error) { setRoomError(error.message); setRacingQueueWaiting(false); }
+    finally { setRacingQueueBusy(false); setActiveSection("multiplayer"); }
+  };
+
+  const cancelRacingMatchmaking = async () => {
+    try { await requestRoomEvent("racing:matchmaking:cancel", {}); } catch (error) { setRoomError(error.message); }
+    setRacingQueueWaiting(false);
+  };
+
   const joinRpsMatchmaking = async () => {
     setRoomError("");
     setRpsQueueBusy(true);
@@ -909,11 +1027,15 @@ function App() {
 
   const connectedPlayers = room?.players.filter((player) => player.status === "connected").length ?? 0;
   const isHost = Boolean(room && session && room.hostPlayerId === session.playerId);
+  const readyRacers = room?.players.filter((player) => player.status === "connected" && player.isReady).length ?? 0;
+  const ownRacingPlayer = room?.players.find((player) => player.id === session?.playerId);
   const canStart = Boolean(
     room
     && isHost
     && room.status === "waiting"
-    && connectedPlayers >= room.minPlayers,
+    && (room.gameId === "car-racing"
+      ? readyRacers >= room.minPlayers && readyRacers === connectedPlayers
+      : connectedPlayers >= room.minPlayers),
   );
 
   return (
@@ -953,7 +1075,7 @@ function App() {
           <div>
             <p className="welcome">YOUR LOCAL MULTIPLAYER HUB</p>
             <h1>Let's Play Together<span>.</span></h1>
-            <p className="subtitle">Six playable games. One connected gaming hub.</p>
+            <p className="subtitle">Choose from the games below and race your friends online.</p>
           </div>
           <div className="header-actions">
             {account && (
@@ -1073,6 +1195,7 @@ function App() {
                           {player.isHost && (
                             <span className="host-label"><Crown size={13} /> Host</span>
                           )}
+                          {room.gameId === "car-racing" && room.status === "waiting" && <span className={`player-status ${player.isReady ? "connected" : "reconnecting"}`}>{player.isReady ? "Ready" : "Not ready"}</span>}
                           <span className={`player-status ${player.status}`}>
                             {player.status === "connected" ? "Connected" : "Reconnecting"}
                           </span>
@@ -1081,6 +1204,22 @@ function App() {
                       ))}
                     </ul>
 
+                    {room.gameId === "car-racing" && room.status === "waiting" && room.raceOptions && (
+                      <div className="racing-lobby-settings">
+                        <div className="racing-lobby-title"><span>RACE SETUP</span><strong>Choose your circuit</strong><small>Every connected racer must be ready before the host can start.</small></div>
+                        <label>Track<select value={room.raceOptions.trackId} disabled={!isHost} onChange={(event) => configureRacingRoom({ trackId: event.target.value })}>
+                          <option value="city-circuit">City Circuit</option><option value="desert-circuit">Desert Circuit</option><option value="forest-circuit">Forest Circuit</option>
+                        </select></label>
+                        <label>Laps<select value={room.raceOptions.laps} disabled={!isHost} onChange={(event) => configureRacingRoom({ laps: Number(event.target.value) })}>
+                          {[1, 2, 3, 5].map((laps) => <option key={laps} value={laps}>{laps} {laps === 1 ? "lap" : "laps"}</option>)}
+                        </select></label>
+                        <label className="racing-option-toggle"><input type="checkbox" checked={room.raceOptions.collisionsEnabled} disabled={!isHost} onChange={(event) => configureRacingRoom({ collisionsEnabled: event.target.checked })} /> Collisions</label>
+                        <label className="racing-option-toggle"><input type="checkbox" checked={room.raceOptions.nitroEnabled} disabled={!isHost} onChange={(event) => configureRacingRoom({ nitroEnabled: event.target.checked })} /> Nitro boost</label>
+                      </div>
+                    )}
+                    {room.status === "started" && room.gameId === "car-racing" && room.game && (
+                      <CarRacing room={room} playerId={session?.playerId} connected={connectionStatus === "connected"} onInput={sendRacingInput} onRematch={requestRacingRematch} onReturnToDashboard={returnToDashboard} />
+                    )}
                     {room.status === "started" && room.gameId === "tic-tac-toe" && room.game && (
                       <TicTacToe
                         room={room}
@@ -1117,6 +1256,9 @@ function App() {
                     )}
                     {room.status === "started" && room.gameId === "checkers" && room.game && (
                       <CheckersGame room={room} playerId={session?.playerId} connected={connectionStatus === "connected"} onAction={playCheckersAction} onRematch={requestCheckersRematch} />
+                    )}
+                    {room.status === "started" && room.gameId === "battleship" && room.game && (
+                      <BattleshipGame room={room} playerId={session?.playerId} connected={connectionStatus === "connected"} onAction={playBattleshipAction} onRematch={requestBattleshipRematch} onReturnToLobby={returnToDashboard} />
                     )}
                     {room.status === "started" && room.gameId === "chess" && room.game && (
                       <ChessGame room={room} playerId={session?.playerId} connected={connectionStatus === "connected"} onAction={playChessAction} onRematch={requestChessRematch} />
@@ -1180,6 +1322,11 @@ function App() {
                     {roomError && <p className="form-error" role="alert">{roomError}</p>}
 
                     <div className="lobby-actions">
+                      {room.gameId === "car-racing" && room.status === "waiting" && (
+                        <button className={ownRacingPlayer?.isReady ? "secondary-button" : "create"} type="button" onClick={() => setRacingReady(!ownRacingPlayer?.isReady)} disabled={connectionStatus !== "connected"}>
+                          <Check size={15} /> {ownRacingPlayer?.isReady ? "Ready ? click to change" : "I'm ready to race"}
+                        </button>
+                      )}
                       {isHost && room.status === "waiting" && (
                         <button
                           className="create"
@@ -1190,6 +1337,9 @@ function App() {
                           <Play size={15} />
                           Start Game
                         </button>
+                      )}
+                      {isHost && room.status === "waiting" && room.gameId === "car-racing" && connectedPlayers >= room.minPlayers && readyRacers < connectedPlayers && (
+                        <span className="lobby-hint">Waiting for every connected racer to be ready ({readyRacers}/{connectedPlayers}).</span>
                       )}
                       {isHost && room.status === "waiting" && connectedPlayers < room.minPlayers && (
                         <span className="lobby-hint">
@@ -1226,6 +1376,26 @@ function App() {
                     ) : (
                       <button className="create ludo-queue-button" type="button" onClick={joinCheckersMatchmaking} disabled={checkersQueueBusy || connectionStatus !== "connected"}>
                         <Play size={16} /> {checkersQueueBusy ? "Joining queue…" : "Quick Match · Checkers"}
+                      </button>
+                    )}
+                    {battleshipQueueWaiting ? (
+                      <div className="ludo-queue-status" role="status">
+                        <LoadingIndicator label="Finding a Battleship opponent" />
+                        <button type="button" className="leave-room-button" onClick={cancelBattleshipMatchmaking}>Cancel search</button>
+                      </div>
+                    ) : (
+                      <button className="create ludo-queue-button" type="button" onClick={joinBattleshipMatchmaking} disabled={battleshipQueueBusy || connectionStatus !== "connected"}>
+                        <Play size={16} /> {battleshipQueueBusy ? "Joining queue..." : "Quick Match - Battleship"}
+                      </button>
+                    )}
+                    {racingQueueWaiting ? (
+                      <div className="ludo-queue-status" role="status">
+                        <LoadingIndicator label="Finding racers" />
+                        <button type="button" className="leave-room-button" onClick={cancelRacingMatchmaking}>Cancel search</button>
+                      </div>
+                    ) : (
+                      <button className="create ludo-queue-button" type="button" onClick={joinRacingMatchmaking} disabled={racingQueueBusy || connectionStatus !== "connected"}>
+                        <Play size={16} /> {racingQueueBusy ? "Joining queue?" : "Quick Race ? Car Racing"}
                       </button>
                     )}
                     {chessQueueWaiting ? (
@@ -1309,7 +1479,7 @@ function App() {
           <div className="modal" role="dialog" aria-modal="true" aria-labelledby="game-dialog-title" onMouseDown={(event) => event.target === event.currentTarget && setSelectedGame(null)}>
             <div className="modal-content">
               <h2 id="game-dialog-title">{selectedGame.name}</h2>
-              <p>{selectedGame.players} · This game is coming soon. Choose one of the six playable games to start now.</p>
+              <p>{selectedGame.players} · This game is coming soon. Choose an available game to start now.</p>
               <button type="button" onClick={() => setSelectedGame(null)}>Close</button>
             </div>
           </div>

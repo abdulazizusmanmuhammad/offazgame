@@ -5,7 +5,7 @@ import { gameName, games } from "./gameList.js";
 import { PlayerAvatar } from "./AccountPanel.jsx";
 import "./Leaderboard.css";
 
-const inviteGames = games.filter((game) => game.id === "tic-tac-toe" || game.id === "connect-4" || game.id === "ludo" || game.id === "snake-and-ladders" || game.id === "8-ball-pool" || game.id === "chess" || game.id === "rock-paper-scissors" || game.id === "checkers");
+const inviteGames = games.filter((game) => game.id === "tic-tac-toe" || game.id === "connect-4" || game.id === "ludo" || game.id === "snake-and-ladders" || game.id === "8-ball-pool" || game.id === "chess" || game.id === "rock-paper-scissors" || game.id === "checkers" || game.id === "battleship" || game.id === "car-racing");
 
 function MatchRow({ match, onOpenProfile }) {
   const roundSummary = match.gameId === "rock-paper-scissors"

@@ -31,8 +31,10 @@ test("shop purchases use trusted prices, persist ownership and equip only owned 
     recordWin(store, "shop-match-one", alice.id, bob.id, now - 1_000);
     recordWin(store, "shop-match-two", alice.id, bob.id, now - 500);
     assert.equal(store.getWallet(alice.id).balance, 100);
-    assert.equal(SHOP_CATEGORIES.length, 9);
+    assert.equal(SHOP_CATEGORIES.length, 11);
+    assert.ok(SHOP_ITEMS.some(({ id, category }) => id === "car-city-sprint" && category === "racing-car"));
     assert.ok(SHOP_ITEMS.some(({ id }) => id === "animated-fox-spark"));
+    assert.ok(SHOP_ITEMS.some(({ id, category }) => id === "fleet-golden-armada" && category === "battleship-fleet"));
 
     const item = store.getShopSnapshot(alice.id).catalog.find(({ id }) => id === "avatar-arcade-ace");
     assert.equal(item.owned, false);

@@ -322,7 +322,7 @@ export class PlayerStore {
     if (detailsJson.length > 16_384) throw new AccountError("INVALID_MATCH", "Match details are too large to save.");
     const validParticipantCount = Array.isArray(participants)
       && participants.length >= 2
-      && participants.length <= (["ludo", "snake-and-ladders"].includes(gameId) ? 4 : 2);
+      && participants.length <= (["ludo", "snake-and-ladders", "car-racing"].includes(gameId) ? 4 : 2);
     if (!Number.isSafeInteger(finishedAt) || !["won", "draw"].includes(status) || !validParticipantCount) {
       throw new AccountError("INVALID_MATCH", "The completed match data is invalid.");
     }

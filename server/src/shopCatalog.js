@@ -5,6 +5,8 @@ export const SHOP_CATEGORIES = Object.freeze([
   { id: "animated-avatar", label: "Animated Avatars" },
   { id: "dice-skin", label: "Dice Skins" },
   { id: "board-theme", label: "Game Board Themes" },
+  { id: "battleship-fleet", label: "Battleship Fleets" },
+  { id: "racing-car", label: "Racing Cars" },
   { id: "chat-emoji", label: "Chat Emojis" },
   { id: "victory-effect", label: "Victory Effects" },
   { id: "player-badge", label: "Player Badges" },
@@ -36,6 +38,13 @@ export const SHOP_ITEMS = Object.freeze([
   { id: "board-jade", category: "board-theme", name: "Jade Arcade", description: "Deep green with warm gold lines.", price: 190, rarity: "Rare", icon: "▦", background: "linear-gradient(145deg,#51d7a3,#174f55)", accent: "#c4ffe4" },
   { id: "board-cosmic", category: "board-theme", name: "Cosmic Dusk", description: "A purple arena under the stars.", price: 290, rarity: "Epic", icon: "✦", background: "linear-gradient(145deg,#9b6bff,#211b4e)", accent: "#eadbff" },
   { id: "board-solar", category: "board-theme", name: "Solar Flare", description: "Bright amber accents on midnight blue.", price: 390, rarity: "Legendary", icon: "☼", background: "linear-gradient(145deg,#ffd66b,#e15f5d,#31284f)", accent: "#fff2bc" },
+
+  { id: "fleet-golden-armada", category: "battleship-fleet", name: "Golden Armada", description: "Gold-finished hulls for your Battleship fleet.", price: 280, rarity: "Epic", icon: "??", background: "linear-gradient(145deg,#ffe47b,#9d672f,#342718)", accent: "#ffd36a" },
+  { id: "fleet-deep-current", category: "battleship-fleet", name: "Deep Current", description: "A luminous teal finish inspired by open water.", price: 190, rarity: "Rare", icon: "?", background: "linear-gradient(145deg,#54e8df,#0d5368,#102936)", accent: "#75f4e3" },
+
+  { id: "car-city-sprint", category: "racing-car", name: "City Sprint", description: "A balanced arcade coupe with a bright red finish.", price: 260, rarity: "Rare", icon: "\u{1F697}", background: "linear-gradient(145deg,#ff7182,#852b51)", accent: "#ff7182" },
+  { id: "car-neon-gt", category: "racing-car", name: "Neon GT", description: "A midnight grand tourer with a vivid cyan finish.", price: 420, rarity: "Epic", icon: "\u{1F3CE}\uFE0F", background: "linear-gradient(145deg,#59e4fa,#26429a)", accent: "#59e4fa" },
+  { id: "car-rally-fox", category: "racing-car", name: "Rally Fox", description: "A forest-ready rally car in warm amber paint.", price: 350, rarity: "Epic", icon: "\u{1F3C1}", background: "linear-gradient(145deg,#ffc46b,#a64f35)", accent: "#ffc46b" },
 
   { id: "emoji-gg", category: "chat-emoji", name: "GG Spark", description: "A good game, with extra shine.", price: 35, rarity: "Common", icon: "✨", background: "linear-gradient(145deg,#9e8bff,#4846a6)", accent: "#efeaff" },
   { id: "emoji-wow", category: "chat-emoji", name: "Wow Face", description: "For those unexpected plays.", price: 55, rarity: "Common", icon: "😮", background: "linear-gradient(145deg,#ffd66b,#e56e52)", accent: "#fff3bd" },
