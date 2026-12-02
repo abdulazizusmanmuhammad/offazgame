@@ -1,24 +1,12 @@
 import Database from "better-sqlite3";
 import { basename, resolve } from "node:path";
 import { writeFileSync } from "node:fs";
+import { TextDecoder } from "node:util";
+import { PlayerStore } from "./playerStore.js";
 import { PostgresSchemaMismatchError, verifyPostgresSchema } from "./postgresSchemaVerification.js";
 
 const INSERT_BATCH_SIZE = 250;
 const VERIFY_PAGE_SIZE = 250;
-const INTEGER_COLUMNS = Object.freeze({
-  players: ["last_seen_at", "created_at"],
-  sessions: ["expires_at", "created_at"],
-  friendships: ["created_at", "updated_at", "accepted_at"],
-  matches: ["finished_at"],
-  match_players: ["points"],
-  ranking_totals: ["wins", "losses", "draws", "matches", "points"],
-  ranking_history: ["points_awarded", "points_after", "created_at"],
-  coin_wallets: ["balance", "updated_at"],
-  coin_transactions: ["coins", "balance_after", "created_at"],
-  player_inventory: ["purchased_at"],
-  player_equipped_items: ["equipped_at"],
-  coin_economy_transactions: ["delta", "balance_after", "created_at"],
-});
 export const MIGRATION_TABLES = Object.freeze([
   { name: "players", columns: ["id", "username", "username_key", "password_salt", "password_hash", "avatar_url", "last_seen_at", "created_at"], primaryKey: ["id"] },
   { name: "sessions", columns: ["token_hash", "player_id", "expires_at", "created_at"], primaryKey: ["token_hash"] },
@@ -144,6 +132,8 @@ export function openValidatedSqliteSource(sourcePath) {
   try {
     db = new Database(absolutePath, { readonly: true, fileMustExist: true });
     db.defaultSafeIntegers(true);
+    // Keep validation and migration reads on the same read-only snapshot.
+    db.exec("BEGIN");
     validateSqliteSource(db);
     const tableCounts = Object.fromEntries(
       MIGRATION_TABLES.map(({ name }) => [name, reportCount(sourceCount(db, name))]),
@@ -166,40 +156,449 @@ export function openValidatedSqliteSource(sourcePath) {
   }
 }
 
+function schemaMismatch(tableName, detail) {
+  throw new MigrationInputError(
+    `SQLite schema mismatch in table ${tableName}: ${detail}.`,
+    "SQLITE_SCHEMA_MISMATCH",
+  );
+}
+
+function skipQuotedSql(sql, start, quote) {
+  const closingQuote = quote === "[" ? "]" : quote;
+  for (let index = start + 1; index < sql.length; index += 1) {
+    if (sql[index] !== closingQuote) continue;
+    if (quote !== "[" && sql[index + 1] === closingQuote) {
+      index += 1;
+      continue;
+    }
+    return index + 1;
+  }
+  return sql.length;
+}
+
+function normalizeCheckExpression(expression) {
+  let normalized = "";
+  let quote = null;
+  let pendingSpace = false;
+  for (let index = 0; index < expression.length; index += 1) {
+    const character = expression[index];
+    if (quote) {
+      normalized += character;
+      if (character === quote) {
+        if (expression[index + 1] === quote) {
+          normalized += expression[index + 1];
+          index += 1;
+        } else {
+          quote = null;
+        }
+      }
+    } else if (character === "'" || character === '"' || character === "`") {
+      if (pendingSpace && normalized && !/[,(<>=!]$/.test(normalized)) normalized += " ";
+      normalized += character;
+      pendingSpace = false;
+      quote = character;
+    } else if (/\s/.test(character)) {
+      pendingSpace = true;
+    } else if ("(),<>!=".includes(character)) {
+      normalized = normalized.trimEnd() + character;
+      pendingSpace = false;
+    } else {
+      if (pendingSpace && normalized && !/[,(<>=!]$/.test(normalized)) normalized += " ";
+      normalized += character.toLowerCase();
+      pendingSpace = false;
+    }
+  }
+  return normalized.trim();
+}
+
+function readCheckConstraints(db, tableName) {
+  const definition = db.prepare(
+    "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = ?",
+  ).get(tableName)?.sql ?? "";
+  const expressions = [];
+  for (let index = 0; index < definition.length; index += 1) {
+    const character = definition[index];
+    if (character === "'" || character === '"' || character === "`" || character === "[") {
+      index = skipQuotedSql(definition, index, character) - 1;
+      continue;
+    }
+    if (definition.slice(index, index + 5).toUpperCase() !== "CHECK"
+      || /[A-Z0-9_]/i.test(definition[index - 1] ?? "")
+      || /[A-Z0-9_]/i.test(definition[index + 5] ?? "")) continue;
+
+    let open = index + 5;
+    while (/\s/.test(definition[open] ?? "")) open += 1;
+    if (definition[open] !== "(") continue;
+
+    let depth = 0;
+    let close = -1;
+    for (let cursor = open; cursor < definition.length; cursor += 1) {
+      const current = definition[cursor];
+      if (current === "'" || current === '"' || current === "`" || current === "[") {
+        cursor = skipQuotedSql(definition, cursor, current) - 1;
+      } else if (current === "(") {
+        depth += 1;
+      } else if (current === ")") {
+        depth -= 1;
+        if (depth === 0) {
+          close = cursor;
+          break;
+        }
+      }
+    }
+    if (close < 0) schemaMismatch(tableName, "a CHECK constraint is malformed");
+    const expression = definition.slice(open + 1, close).trim();
+    expressions.push({ expression, normalized: normalizeCheckExpression(expression) });
+    index = close;
+  }
+  return expressions.sort((left, right) => left.normalized.localeCompare(right.normalized));
+}
+
+function readCheckExpressions(db, tableName) {
+  return readCheckConstraints(db, tableName).map(({ normalized }) => normalized);
+}
+
+function readForeignKeyDefinitions(db, tableName) {
+  const rows = db.pragma(`foreign_key_list(${quoteIdentifier(tableName)})`);
+  const groups = new Map();
+  for (const row of rows) {
+    if (!groups.has(row.id)) groups.set(row.id, []);
+    groups.get(row.id).push(row);
+  }
+  return [...groups.values()]
+    .map((group) => group.sort((left, right) => Number(left.seq) - Number(right.seq)).map((row) => ({
+      table: row.table,
+      from: row.from,
+      to: row.to,
+      on_update: row.on_update,
+      on_delete: row.on_delete,
+      match: row.match,
+    })))
+    .sort((left, right) => JSON.stringify(left).localeCompare(JSON.stringify(right)));
+}
+
+function readIndexDefinitions(db, tableName) {
+  return db.pragma(`index_list(${quoteIdentifier(tableName)})`)
+    .map((index) => ({
+      name: index.origin === "c" ? index.name : null,
+      unique: Number(index.unique),
+      origin: index.origin,
+      partial: Number(index.partial),
+      columns: db.pragma(`index_xinfo(${quoteIdentifier(index.name)})`)
+        .filter((column) => Number(column.key) === 1)
+        .map((column) => ({
+          seqno: Number(column.seqno),
+          cid: Number(column.cid),
+          name: column.name,
+          desc: Number(column.desc),
+          coll: column.coll,
+        })),
+    }))
+    .sort((left, right) => JSON.stringify(left).localeCompare(JSON.stringify(right)));
+}
+
+function normalizeSqliteDefault(value) {
+  if (value === null || value === undefined) return null;
+  let normalized = String(value).trim();
+
+  let changed = true;
+  while (changed && normalized.length >= 2 && normalized.startsWith("(") && normalized.endsWith(")") ) {
+    let depth = 0;
+    let enclosesEntireExpression = true;
+    for (let index = 0; index < normalized.length; index += 1) {
+      const character = normalized[index];
+      if (character === "'" || character === '"' || character === "`" || character === "[") {
+        index = skipQuotedSql(normalized, index, character) - 1;
+        continue;
+      }
+      if (character === "(") depth += 1;
+      if (character === ")") {
+        depth -= 1;
+        if (depth === 0 && index !== normalized.length - 1) {
+          enclosesEntireExpression = false;
+          break;
+        }
+      }
+      if (depth < 0) {
+        enclosesEntireExpression = false;
+        break;
+      }
+    }
+    if (!enclosesEntireExpression) break;
+    normalized = normalized.slice(1, -1).trim();
+  }
+
+  normalized = normalizeCheckExpression(normalized);
+  if (/^[+-]?\d+(?:\.\d+)?(?:[Ee][+-]?\d+)?$/.test(normalized)) return normalized;
+  if (/^(?:null|true|false|current_timestamp|current_time|current_date)$/i.test(normalized)) {
+    return normalized.toLowerCase();
+  }
+  return normalized;
+}
+
+function compareSqliteTableSchema(source, expected, table) {
+  const tableName = table.name;
+  const sourceColumns = source.pragma(`table_xinfo(${quoteIdentifier(tableName)})`);
+  const expectedColumns = expected.pragma(`table_xinfo(${quoteIdentifier(tableName)})`);
+  const sourceByName = new Map(sourceColumns.map((column) => [column.name, column]));
+  const expectedByName = new Map(expectedColumns.map((column) => [column.name, column]));
+  const missing = expectedColumns.filter((column) => !sourceByName.has(column.name)).map(({ name }) => name);
+  const unexpected = sourceColumns.filter((column) => !expectedByName.has(column.name)).map(({ name }) => name);
+  if (missing.length || unexpected.length) {
+    schemaMismatch(tableName, `columns differ (missing: ${missing.join(", ") || "none"}; unexpected: ${unexpected.join(", ") || "none"})`);
+  }
+  const mappedColumns = [...table.columns].sort();
+  const expectedMappedColumns = expectedColumns.map(({ name }) => name).sort();
+  if (JSON.stringify(mappedColumns) !== JSON.stringify(expectedMappedColumns)) {
+    schemaMismatch(tableName, "migration column mapping does not cover the expected columns exactly");
+  }
+
+  const sourcePrimaryKey = sourceColumns.filter((column) => column.pk > 0)
+    .sort((left, right) => Number(left.pk) - Number(right.pk)).map(({ name }) => name);
+  if (JSON.stringify(sourcePrimaryKey) !== JSON.stringify(table.primaryKey)) {
+    schemaMismatch(tableName, `primary key differs (expected ${table.primaryKey.join(", ") || "none"}; found ${sourcePrimaryKey.join(", ") || "none"})`);
+  }
+
+  for (const expectedColumn of expectedColumns) {
+    const sourceColumn = sourceByName.get(expectedColumn.name);
+    if (sourceColumn.type.trim().toUpperCase() !== expectedColumn.type.trim().toUpperCase()) {
+      schemaMismatch(tableName, `column ${expectedColumn.name} has declared type ${sourceColumn.type || "none"}; expected ${expectedColumn.type || "none"}`);
+    }
+    if (Number(sourceColumn.notnull) !== Number(expectedColumn.notnull)) {
+      schemaMismatch(tableName, `column ${expectedColumn.name} has different nullability`);
+    }
+    if (normalizeSqliteDefault(sourceColumn.dflt_value) !== normalizeSqliteDefault(expectedColumn.dflt_value)) {
+      schemaMismatch(tableName, `column ${expectedColumn.name} has a different default`);
+    }
+    if (Number(sourceColumn.pk) !== Number(expectedColumn.pk)) {
+      schemaMismatch(tableName, `column ${expectedColumn.name} has a different primary-key position`);
+    }
+    if (Number(sourceColumn.hidden) !== Number(expectedColumn.hidden)) {
+      schemaMismatch(tableName, `column ${expectedColumn.name} has a different generated/hidden status`);
+    }
+  }
+
+  const sourceTable = source.pragma("table_list").find((row) => row.schema === "main" && row.name === tableName);
+  const expectedTable = expected.pragma("table_list").find((row) => row.schema === "main" && row.name === tableName);
+  if (!sourceTable || !expectedTable
+    || sourceTable.type !== expectedTable.type
+    || Number(sourceTable.ncol) !== Number(expectedTable.ncol)
+    || Number(sourceTable.wr) !== Number(expectedTable.wr)
+    || Number(sourceTable.strict) !== Number(expectedTable.strict)) {
+    schemaMismatch(tableName, "table storage options differ");
+  }
+
+  if (JSON.stringify(readForeignKeyDefinitions(source, tableName))
+    !== JSON.stringify(readForeignKeyDefinitions(expected, tableName))) {
+    schemaMismatch(tableName, "foreign-key definitions differ");
+  }
+  if (JSON.stringify(readCheckExpressions(source, tableName))
+    !== JSON.stringify(readCheckExpressions(expected, tableName))) {
+    schemaMismatch(tableName, "CHECK constraints differ");
+  }
+  if (JSON.stringify(readIndexDefinitions(source, tableName))
+    !== JSON.stringify(readIndexDefinitions(expected, tableName))) {
+    schemaMismatch(tableName, "unique constraints or indexes differ");
+  }
+}
+
+function validateStoredValues(db, table) {
+  const metadata = db.pragma(`table_xinfo(${quoteIdentifier(table.name)})`);
+  const checks = [];
+  for (const column of metadata) {
+    const quotedColumn = quoteIdentifier(column.name);
+    const notNull = Number(column.notnull) === 1 || table.primaryKey.includes(column.name);
+    const expectedStorageType = column.type.trim().toUpperCase() === "INTEGER" ? "integer" : "text";
+    if (notNull) {
+      checks.push({
+        column: column.name,
+        condition: `${quotedColumn} IS NULL`,
+        reason: "NULL in a PostgreSQL NOT NULL column",
+      });
+    }
+    checks.push({
+      column: column.name,
+      condition: `${quotedColumn} IS NOT NULL AND typeof(${quotedColumn}) <> '${expectedStorageType}'`,
+      reason: `stored value is not SQLite ${expectedStorageType} data`,
+    });
+    if (expectedStorageType === "text") {
+      checks.push({
+        column: column.name,
+        condition: `typeof(${quotedColumn}) = 'text' AND instr(${quotedColumn}, char(0)) > 0`,
+        reason: "text contains a NUL character that PostgreSQL cannot store",
+      });
+    }
+  }
+
+  const invalidCondition = checks.map(({ condition }) => `(${condition})`).join(" OR ");
+  const invalidColumn = checks.map(({ column, condition }) =>
+    `WHEN ${condition} THEN '${column.replaceAll("'", "''")}'`).join(" ");
+  const invalidReason = checks.map(({ reason, condition }) =>
+    `WHEN ${condition} THEN '${reason.replaceAll("'", "''")}'`).join(" ");
+  const invalid = db.prepare(`
+    SELECT rowid AS row_number,
+      CASE ${invalidColumn} END AS invalid_column,
+      CASE ${invalidReason} END AS reason
+    FROM ${quoteIdentifier(table.name)}
+    WHERE ${invalidCondition}
+    ORDER BY rowid
+    LIMIT 1
+  `).get();
+  if (invalid) {
+    throw new MigrationInputError(
+      `Invalid SQLite value in ${table.name}.${invalid.invalid_column} at rowid ${invalid.row_number}: ${invalid.reason}.`,
+      "SQLITE_DATA_INVALID",
+    );
+  }
+}
+
+function validateCheckValues(db, expected, table) {
+  const checks = readCheckConstraints(expected, table.name);
+  if (checks.length === 0) return;
+  const invalidCondition = checks.map(({ expression }) => `NOT (${expression})`).join(" OR ");
+  const violatedCheck = checks.map(({ expression }, index) =>
+    `WHEN NOT (${expression}) THEN ${index + 1}`).join(" ");
+  const violatedExpression = checks.map(({ expression }, index) =>
+    `WHEN NOT (${expression}) THEN '${expression.replaceAll("'", "''")}'`).join(" ");
+  const invalid = db.prepare(`
+    SELECT rowid AS row_number,
+      CASE ${violatedCheck} END AS check_number,
+      CASE ${violatedExpression} END AS check_expression
+    FROM ${quoteIdentifier(table.name)}
+    WHERE ${invalidCondition}
+    ORDER BY rowid
+    LIMIT 1
+  `).get();
+  if (invalid) {
+    throw new MigrationInputError(
+      `SQLite CHECK constraint ${invalid.check_number} (${invalid.check_expression}) failed in ${table.name} at rowid ${invalid.row_number}.`,
+      "SQLITE_CONSTRAINT_VIOLATION",
+    );
+  }
+}
+
+function validateUtf8TextValues(db, table) {
+  const textColumns = db.pragma(`table_info(${quoteIdentifier(table.name)})`)
+    .filter((column) => column.type.trim().toUpperCase() === "TEXT");
+  if (textColumns.length === 0) return;
+
+  const selectedColumns = textColumns.map((column, index) =>
+    `CAST(${quoteIdentifier(column.name)} AS BLOB) AS ${quoteIdentifier(`text_bytes_${index}`)}`);
+  const decoder = new TextDecoder("utf-8", { fatal: true });
+  const rows = db.prepare(`
+    SELECT rowid AS row_number, ${selectedColumns.join(", ")}
+    FROM ${quoteIdentifier(table.name)}
+    ORDER BY rowid
+  `).iterate();
+  for (const row of rows) {
+    for (let index = 0; index < textColumns.length; index += 1) {
+      const bytes = row[`text_bytes_${index}`];
+      if (bytes === null) continue;
+      try {
+        decoder.decode(bytes);
+      } catch {
+        throw new MigrationInputError(
+          `Invalid UTF-8 in ${table.name}.${textColumns[index].name} at rowid ${row.row_number}.`,
+          "SQLITE_DATA_INVALID",
+        );
+      }
+    }
+  }
+}
+
+function describeForeignKeyViolation(db, violation) {
+  const foreignKeyRows = db.pragma(`foreign_key_list(${quoteIdentifier(violation.table)})`)
+    .filter((row) => Number(row.id) === Number(violation.fkid));
+  foreignKeyRows.sort((left, right) => Number(left.seq) - Number(right.seq));
+
+  const referencingColumns = [...new Set(foreignKeyRows.map((row) => row.from).filter(Boolean))];
+  const parentColumns = [...new Set(foreignKeyRows.map((row) => row.to).filter(Boolean))];
+  const firstRow = foreignKeyRows[0];
+  const referencing = referencingColumns.length > 0
+    ? `${violation.table}.${referencingColumns.join(", " + violation.table + ".")}`
+    : violation.table;
+  const parent = firstRow
+    ? `${violation.parent}.${parentColumns.join(", " + violation.parent + ".")}`
+    : violation.parent;
+  const rowIdentifier = violation.rowid === null || violation.rowid === undefined
+    ? "row identifier unavailable"
+    : `rowid ${violation.rowid}`;
+  return { referencing, parent, rowIdentifier };
+}
+
 function validateSqliteSource(db) {
-  const integrity = db.pragma("integrity_check");
-  if (integrity.length !== 1 || integrity[0].integrity_check !== "ok") {
-    throw new MigrationInputError("The SQLite integrity check failed.", "SQLITE_INTEGRITY_FAILED");
+  const sourceEncoding = String(db.pragma("encoding", { simple: true })).toUpperCase();
+  if (sourceEncoding !== "UTF-8") {
+    throw new MigrationInputError(
+      `SQLite database encoding ${sourceEncoding || "unknown"} is unsupported; PostgreSQL text migration requires UTF-8 source data.`,
+      "SQLITE_ENCODING_UNSUPPORTED",
+    );
   }
 
-  const foreignKeyViolations = db.pragma("foreign_key_check");
-  if (foreignKeyViolations.length > 0) {
-    throw new MigrationInputError("The SQLite foreign-key check failed.", "SQLITE_FOREIGN_KEY_FAILED");
-  }
-
-  const actualTables = db.prepare(`
-    SELECT name FROM sqlite_master
-    WHERE type = 'table' AND name NOT LIKE 'sqlite_%'
-    ORDER BY name
-  `).all().map(({ name }) => name);
-  const expectedTables = MIGRATION_TABLES.map(({ name }) => name).sort();
-  if (actualTables.length !== expectedTables.length
-    || actualTables.some((name, index) => name !== expectedTables[index])) {
-    throw new MigrationInputError("The SQLite source does not have the expected 12-table schema.", "SQLITE_SCHEMA_MISMATCH");
-  }
-
-  for (const table of MIGRATION_TABLES) {
-    const metadata = db.pragma(`table_info(${quoteIdentifier(table.name)})`);
-    const actualColumns = metadata.map(({ name }) => name).sort();
-    const expectedColumns = [...table.columns].sort();
-    if (actualColumns.length !== expectedColumns.length
-      || actualColumns.some((name, index) => name !== expectedColumns[index])) {
-      throw new MigrationInputError("A SQLite table does not match the supported schema.", "SQLITE_SCHEMA_MISMATCH");
+  const expectedStore = new PlayerStore(":memory:");
+  try {
+    const expected = expectedStore.db;
+    const applicationObjects = db.prepare(`
+      SELECT type, name FROM sqlite_master
+      WHERE type IN ('table', 'view', 'trigger')
+      ORDER BY type, name
+    `).all();
+    const actualTables = applicationObjects
+      .filter(({ type, name }) => type === "table" && !name.startsWith("sqlite_"))
+      .map(({ name }) => name)
+      .sort();
+    const unexpectedViews = applicationObjects
+      .filter(({ type, name }) => type === "view" && !name.startsWith("sqlite_"))
+      .map(({ name }) => name);
+    const unexpectedTriggers = applicationObjects
+      .filter(({ type, name }) => type === "trigger" && !name.startsWith("sqlite_"))
+      .map(({ name }) => name);
+    const expectedTables = MIGRATION_TABLES.map(({ name }) => name).sort();
+    if (JSON.stringify(actualTables) !== JSON.stringify(expectedTables)) {
+      throw new MigrationInputError(
+        "The SQLite source does not have the expected current application tables.",
+        "SQLITE_SCHEMA_MISMATCH",
+      );
     }
-    const integerColumns = new Set(INTEGER_COLUMNS[table.name]);
-    if (metadata.some(({ name, type }) => type.toUpperCase() !== (integerColumns.has(name) ? "INTEGER" : "TEXT"))) {
-      throw new MigrationInputError("A SQLite table has a column type that does not match the supported schema.", "SQLITE_SCHEMA_MISMATCH");
+    if (unexpectedViews.length > 0) {
+      throw new MigrationInputError(
+        `Unexpected SQLite views found: ${unexpectedViews.join(", ")}.`,
+        "SQLITE_UNEXPECTED_OBJECT",
+      );
     }
+    if (unexpectedTriggers.length > 0) {
+      throw new MigrationInputError(
+        `Unexpected SQLite triggers found: ${unexpectedTriggers.join(", ")}.`,
+        "SQLITE_UNEXPECTED_OBJECT",
+      );
+    }
+
+    for (const table of MIGRATION_TABLES) compareSqliteTableSchema(db, expected, table);
+    for (const table of MIGRATION_TABLES) {
+      validateStoredValues(db, table);
+      validateUtf8TextValues(db, table);
+      validateCheckValues(db, expected, table);
+    }
+
+    const integrity = db.pragma("integrity_check");
+    if (integrity.length !== 1 || integrity[0].integrity_check !== "ok") {
+      throw new MigrationInputError(
+        `SQLite integrity check failed: ${integrity[0]?.integrity_check ?? "unknown integrity error"}.`,
+        "SQLITE_INTEGRITY_FAILED",
+      );
+    }
+
+    const foreignKeyViolations = db.pragma("foreign_key_check");
+    if (foreignKeyViolations.length > 0) {
+      const violation = foreignKeyViolations[0];
+      const details = describeForeignKeyViolation(db, violation);
+      throw new MigrationInputError(
+        `SQLite foreign-key violation in referencing table ${details.referencing}, ${details.rowIdentifier}, referencing parent ${details.parent}.`,
+        "SQLITE_FOREIGN_KEY_FAILED",
+      );
+    }
+  } finally {
+    expectedStore.close();
   }
 }
 

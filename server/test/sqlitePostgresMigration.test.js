@@ -3,6 +3,7 @@ import { mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
+import Database from "better-sqlite3";
 import { PGlite } from "@electric-sql/pglite";
 import { PlayerStore } from "../src/playerStore.js";
 import { PostgresSchemaMismatchError, verifyPostgresSchema } from "../src/postgresSchemaVerification.js";
@@ -17,6 +18,27 @@ import {
 
 const SCHEMA_SQL = readFileSync(new URL("../migrations/postgres/001_initial_schema.sql", import.meta.url), "utf8");
 
+test("migration mappings cover every canonical SQLite column and primary key", () => {
+  const store = new PlayerStore(":memory:");
+  try {
+    for (const table of MIGRATION_TABLES) {
+      const columns = store.db.pragma(`table_xinfo("${table.name}")`);
+      assert.deepEqual(
+        [...table.columns].sort(),
+        columns.map(({ name }) => name).sort(),
+        `${table.name} migration columns`,
+      );
+      assert.deepEqual(
+        table.primaryKey,
+        columns.filter(({ pk }) => pk > 0).sort((left, right) => left.pk - right.pk).map(({ name }) => name),
+        `${table.name} migration primary key`,
+      );
+    }
+  } finally {
+    store.close();
+  }
+});
+
 test("remote PostgreSQL migration connections always verify TLS certificates", () => {
   const config = createPostgresMigrationClientConfig(
     "postgresql://migration:synthetic-password@db.example.invalid:5432/offazgame",
@@ -30,6 +52,307 @@ test("remote PostgreSQL migration connections always verify TLS certificates", (
   );
   assert.deepEqual(verifyFullConfig.ssl, { rejectUnauthorized: true });
   assert.doesNotMatch(verifyFullConfig.connectionString, /sslmode/i);
+});
+
+test("SQLite source validator checks primary keys, column metadata, and table settings", (t) => {
+  const cases = [
+    {
+      label: "primary key",
+      table: "matches",
+      createSql: `CREATE TABLE matches (
+        id TEXT, game_id TEXT NOT NULL, finished_at INTEGER NOT NULL,
+        status TEXT NOT NULL CHECK(status IN ('won', 'draw')),
+        details_json TEXT NOT NULL DEFAULT '{}'
+      );
+      CREATE INDEX matches_finished_idx ON matches(finished_at, game_id)`,
+      messageFragments: ["matches", "primary key"],
+    },
+    {
+      label: "declared type",
+      table: "matches",
+      createSql: `CREATE TABLE matches (
+        id TEXT PRIMARY KEY, game_id TEXT NOT NULL, finished_at TEXT NOT NULL,
+        status TEXT NOT NULL CHECK(status IN ('won', 'draw')),
+        details_json TEXT NOT NULL DEFAULT '{}'
+      );
+      CREATE INDEX matches_finished_idx ON matches(finished_at, game_id)`,
+      messageFragments: ["matches", "finished_at", "declared type"],
+    },
+    {
+      label: "nullability",
+      table: "matches",
+      createSql: `CREATE TABLE matches (
+        id TEXT PRIMARY KEY, game_id TEXT NOT NULL, finished_at INTEGER NOT NULL,
+        status TEXT NOT NULL CHECK(status IN ('won', 'draw')), details_json TEXT DEFAULT '{}'
+      );
+      CREATE INDEX matches_finished_idx ON matches(finished_at, game_id)`,
+      messageFragments: ["matches", "details_json", "nullability"],
+    },
+    {
+      label: "default",
+      table: "matches",
+      createSql: `CREATE TABLE matches (
+        id TEXT PRIMARY KEY, game_id TEXT NOT NULL, finished_at INTEGER NOT NULL,
+        status TEXT NOT NULL CHECK(status IN ('won', 'draw')), details_json TEXT NOT NULL
+      );
+      CREATE INDEX matches_finished_idx ON matches(finished_at, game_id)`,
+      messageFragments: ["matches", "details_json", "default"],
+    },
+    {
+      label: "foreign key",
+      table: "sessions",
+      createSql: `CREATE TABLE sessions (
+        token_hash TEXT PRIMARY KEY,
+        player_id TEXT NOT NULL REFERENCES players(id) ON DELETE RESTRICT,
+        expires_at INTEGER NOT NULL, created_at INTEGER NOT NULL
+      );
+      CREATE INDEX sessions_player_idx ON sessions(player_id)`,
+      messageFragments: ["sessions", "foreign-key"],
+    },
+    {
+      label: "unique constraint",
+      table: "players",
+      createSql: `CREATE TABLE players (
+        id TEXT PRIMARY KEY, username TEXT NOT NULL, username_key TEXT NOT NULL,
+        password_salt TEXT NOT NULL, password_hash TEXT NOT NULL, avatar_url TEXT,
+        last_seen_at INTEGER, created_at INTEGER NOT NULL
+      )`,
+      messageFragments: ["players", "unique constraints"],
+    },
+    {
+      label: "CHECK constraint",
+      table: "matches",
+      createSql: `CREATE TABLE matches (
+        id TEXT PRIMARY KEY, game_id TEXT NOT NULL, finished_at INTEGER NOT NULL,
+        status TEXT NOT NULL, details_json TEXT NOT NULL DEFAULT '{}'
+      );
+      CREATE INDEX matches_finished_idx ON matches(finished_at, game_id)`,
+      messageFragments: ["matches", "CHECK constraints"],
+    },
+    {
+      label: "incorrect CHECK constraint",
+      table: "matches",
+      createSql: `CREATE TABLE matches (
+        id TEXT PRIMARY KEY, game_id TEXT NOT NULL, finished_at INTEGER NOT NULL,
+        status TEXT NOT NULL CHECK(status IN ('won', 'draw', 'cancelled')),
+        details_json TEXT NOT NULL DEFAULT '{}'
+      );
+      CREATE INDEX matches_finished_idx ON matches(finished_at, game_id)`,
+      messageFragments: ["matches", "CHECK constraints"],
+    },
+    {
+      label: "table storage options",
+      table: "player_inventory",
+      createSql: `CREATE TABLE player_inventory (
+        player_id TEXT NOT NULL REFERENCES players(id) ON DELETE CASCADE,
+        item_id TEXT NOT NULL, purchased_at INTEGER NOT NULL,
+        PRIMARY KEY(player_id, item_id)
+      ) WITHOUT ROWID;
+      CREATE INDEX player_inventory_player_idx ON player_inventory(player_id, purchased_at DESC)`,
+      messageFragments: ["player_inventory", "storage options"],
+    },
+  ];
+
+  for (const item of cases) {
+    const sqlitePath = createSourceFixture(t, (database) => {
+      recreateSqliteTable(database, item.table, item.createSql);
+    });
+    assertSourceValidationError(sqlitePath, {
+      code: "SQLITE_SCHEMA_MISMATCH",
+      messageFragments: item.messageFragments,
+    });
+  }
+
+  const missingIndexPath = createSourceFixture(t, (database) => {
+    database.exec("DROP INDEX sessions_player_idx");
+  });
+  assertSourceValidationError(missingIndexPath, {
+    code: "SQLITE_SCHEMA_MISMATCH",
+    messageFragments: ["sessions", "indexes"],
+  });
+
+  const incorrectIndexPath = createSourceFixture(t, (database) => {
+    database.exec("DROP INDEX sessions_player_idx");
+    database.exec("CREATE INDEX sessions_player_idx ON sessions(expires_at)");
+  });
+  assertSourceValidationError(incorrectIndexPath, {
+    code: "SQLITE_SCHEMA_MISMATCH",
+    messageFragments: ["sessions", "indexes"],
+  });
+});
+
+test("SQLite source validator rejects unexpected tables, views, and triggers", (t) => {
+  const tablePath = createSourceFixture(t, (database) => {
+    database.exec("CREATE TABLE backup_metadata(payload TEXT NOT NULL)");
+  });
+  assertSourceValidationError(tablePath, {
+    code: "SQLITE_SCHEMA_MISMATCH",
+    messageFragments: ["application tables"],
+  });
+
+  const sqliteNamedTablePath = createSourceFixture(t, (database) => {
+    database.exec("CREATE TABLE sqliteBackup(payload TEXT NOT NULL)");
+  });
+  assertSourceValidationError(sqliteNamedTablePath, {
+    code: "SQLITE_SCHEMA_MISMATCH",
+    messageFragments: ["application tables"],
+  });
+
+  const viewPath = createSourceFixture(t, (database) => {
+    database.exec("CREATE VIEW player_summary AS SELECT id, username FROM players");
+  });
+  assertSourceValidationError(viewPath, {
+    code: "SQLITE_UNEXPECTED_OBJECT",
+    messageFragments: ["views", "player_summary"],
+  });
+
+  const triggerPath = createSourceFixture(t, (database) => {
+    database.exec(`CREATE TRIGGER prevent_player_updates
+      BEFORE UPDATE ON players BEGIN
+        SELECT RAISE(IGNORE);
+      END`);
+  });
+  assertSourceValidationError(triggerPath, {
+    code: "SQLITE_UNEXPECTED_OBJECT",
+    messageFragments: ["triggers", "prevent_player_updates"],
+  });
+
+  const internalPath = createSourceFixture(t, (database) => {
+    database.exec("CREATE TABLE autoincrement_probe(id INTEGER PRIMARY KEY AUTOINCREMENT)");
+  });
+  assertSourceValidationError(internalPath, {
+    code: "SQLITE_SCHEMA_MISMATCH",
+    messageFragments: ["application tables"],
+  });
+});
+
+test("SQLite source validator normalizes safe equivalent defaults", (t) => {
+  const equivalentPath = createSourceFixture(t, (database) => {
+    recreateSqliteTable(database, "ranking_totals", `CREATE TABLE ranking_totals (
+      player_id TEXT NOT NULL REFERENCES players(id) ON DELETE CASCADE,
+      scope_id TEXT NOT NULL,
+      wins INTEGER NOT NULL DEFAULT (0),
+      losses INTEGER NOT NULL DEFAULT (0),
+      draws INTEGER NOT NULL DEFAULT (0),
+      matches INTEGER NOT NULL DEFAULT (0),
+      points INTEGER NOT NULL DEFAULT (0),
+      PRIMARY KEY(player_id, scope_id)
+    )`);
+  });
+  const source = openValidatedSqliteSource(equivalentPath);
+  source.db.close();
+
+  const differentPath = createSourceFixture(t, (database) => {
+    recreateSqliteTable(database, "matches", `CREATE TABLE matches (
+      id TEXT PRIMARY KEY, game_id TEXT NOT NULL, finished_at INTEGER NOT NULL,
+      status TEXT NOT NULL CHECK(status IN ('won', 'draw')),
+      details_json TEXT NOT NULL DEFAULT '{"different":true}'
+    );
+    CREATE INDEX matches_finished_idx ON matches(finished_at, game_id)`);
+  });
+  assertSourceValidationError(differentPath, {
+    code: "SQLITE_SCHEMA_MISMATCH",
+    messageFragments: ["matches", "details_json", "default"],
+  });
+});
+
+test("SQLite source validator reports NULL PostgreSQL-required values by rowid", (t) => {
+  const sqlitePath = createSourceFixture(t, (database) => {
+    database.prepare(`INSERT INTO players
+      (id, username, username_key, password_salt, password_hash, created_at)
+      VALUES (NULL, ?, ?, ?, ?, ?)`)
+      .run("NullId", "nullid", "salt", "hash", 1700000002000);
+  });
+  const database = new Database(sqlitePath, { readonly: true });
+  const row = database.prepare("SELECT rowid FROM players WHERE id IS NULL").get();
+  database.close();
+
+  assertSourceValidationError(sqlitePath, {
+    code: "SQLITE_DATA_INVALID",
+    messageFragments: ["players.id", `rowid ${row.rowid}`, "NULL"],
+  });
+});
+
+test("SQLite source validator rejects non-integer and non-text stored values before migration", (t) => {
+  const integerPath = createSourceFixture(t, (database) => {
+    database.prepare("UPDATE matches SET finished_at = ? WHERE id = ?").run("not-a-timestamp", "match-1");
+  });
+  assertSourceValidationError(integerPath, {
+    code: "SQLITE_DATA_INVALID",
+    messageFragments: ["matches.finished_at", "rowid", "SQLite integer"],
+  });
+
+  const textPath = createSourceFixture(t, (database) => {
+    database.prepare("UPDATE players SET avatar_url = ? WHERE id = ?")
+      .run(Buffer.from("not-text"), "player-1");
+  });
+  assertSourceValidationError(textPath, {
+    code: "SQLITE_DATA_INVALID",
+    messageFragments: ["players.avatar_url", "rowid", "SQLite text"],
+  });
+
+  const invalidUtf8Path = createSourceFixture(t, (database) => {
+    database.exec("UPDATE players SET avatar_url = CAST(x'80' AS TEXT) WHERE id = 'player-1'");
+  });
+  assertSourceValidationError(invalidUtf8Path, {
+    code: "SQLITE_DATA_INVALID",
+    messageFragments: ["players.avatar_url", "rowid", "UTF-8"],
+  });
+});
+
+test("SQLite source validator rejects unsupported database text encodings", (t) => {
+  const directory = mkdtempSync(join(tmpdir(), "offazgame-encoding-validation-test-"));
+  const sqlitePath = join(directory, "fixture.sqlite");
+  const database = new Database(sqlitePath);
+  database.pragma("encoding = 'UTF-16le'");
+  database.exec("CREATE TABLE encoding_probe (value TEXT)");
+  database.close();
+  t.after(() => rmSync(directory, { recursive: true, force: true }));
+
+  assertSourceValidationError(sqlitePath, {
+    code: "SQLITE_ENCODING_UNSUPPORTED",
+    messageFragments: ["UTF-16LE", "UTF-8"],
+  });
+});
+
+test("SQLite source validator rejects PostgreSQL-incompatible NUL and CHECK violations", (t) => {
+  const nulPath = createSourceFixture(t, (database) => {
+    database.prepare("UPDATE matches SET details_json = ? WHERE id = ?").run("bad\u0000json", "match-1");
+  });
+  assertSourceValidationError(nulPath, {
+    code: "SQLITE_DATA_INVALID",
+    messageFragments: ["matches.details_json", "rowid", "NUL"],
+  });
+
+  const checkPath = createSourceFixture(t, (database) => {
+    database.pragma("ignore_check_constraints = ON");
+    database.prepare(`INSERT INTO matches(id, game_id, finished_at, status, details_json)
+      VALUES (?, ?, ?, ?, ?)`).run("invalid-status", "chess", 1700000002001, "invalid", "{}");
+  });
+  assertSourceValidationError(checkPath, {
+    code: "SQLITE_CONSTRAINT_VIOLATION",
+    messageFragments: ["CHECK constraint", "status", "IN", "failed", "matches", "rowid"],
+  });
+});
+
+test("SQLite source validator reports foreign-key violations before PostgreSQL insertion", (t) => {
+  const sqlitePath = createSourceFixture(t, (database) => {
+    database.prepare(`INSERT INTO sessions(token_hash, player_id, expires_at, created_at)
+      VALUES (?, ?, ?, ?)`).run("orphan-session", "missing-player", 1800000000000, 1700000002000);
+  });
+  assertSourceValidationError(sqlitePath, {
+    code: "SQLITE_FOREIGN_KEY_FAILED",
+    messageFragments: ["sessions.player_id", "rowid", "players.id"],
+  });
+
+  const compositePath = createSourceFixture(t, (database) => {
+    database.prepare(`INSERT INTO player_equipped_items(player_id, category, item_id, equipped_at)
+      VALUES (?, ?, ?, ?)`).run("missing-player", "board", "missing-item", 1700000002000);
+  });
+  assertSourceValidationError(compositePath, {
+    code: "SQLITE_FOREIGN_KEY_FAILED",
+    messageFragments: ["player_equipped_items.player_id", "player_equipped_items.item_id", "rowid", "player_inventory.player_id", "player_inventory.item_id"],
+  });
 });
 
 test("remote PostgreSQL migration connections reject insecure or overriding TLS options", () => {
@@ -132,6 +455,44 @@ function addFixtureData(database, extraPlayers = 0) {
     addExtraPlayer.run(id, `Extra${index}`, `extra${index}`, "synthetic-salt", "synthetic-password-hash", 1700000001000 + index);
     addExtraWallet.run(id, index, 1700000001000 + index);
   }
+}
+
+function createSourceFixture(t, mutate) {
+  const directory = mkdtempSync(join(tmpdir(), "offazgame-source-validation-test-"));
+  const sqlitePath = join(directory, "fixture.sqlite");
+  const store = new PlayerStore(sqlitePath);
+  try {
+    addFixtureData(store.db);
+  } finally {
+    store.close();
+  }
+  const database = new Database(sqlitePath);
+  try {
+    database.pragma("foreign_keys = OFF");
+    mutate(database);
+  } finally {
+    database.close();
+  }
+  t.after(() => rmSync(directory, { recursive: true, force: true }));
+  return sqlitePath;
+}
+
+function recreateSqliteTable(database, tableName, createSql) {
+  const table = MIGRATION_TABLES.find(({ name }) => name === tableName);
+  const columns = table.columns.map((column) => `"${column}"`).join(", ");
+  database.exec(`CREATE TEMP TABLE saved_source_rows AS SELECT ${columns} FROM "${tableName}"`);
+  database.exec(`DROP TABLE "${tableName}"`);
+  database.exec(createSql);
+  database.exec(`INSERT INTO "${tableName}" (${columns}) SELECT ${columns} FROM saved_source_rows`);
+  database.exec("DROP TABLE saved_source_rows");
+}
+
+function assertSourceValidationError(sqlitePath, expected) {
+  assert.throws(() => openValidatedSqliteSource(sqlitePath), (error) => {
+    assert.equal(error.code, expected.code);
+    for (const fragment of expected.messageFragments) assert.ok(error.message.includes(fragment), error.message);
+    return true;
+  });
 }
 
 async function applySchema(client) {
