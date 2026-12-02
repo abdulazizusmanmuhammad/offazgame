@@ -1,6 +1,10 @@
+import { createHash, randomBytes, randomUUID, scryptSync, timingSafeEqual } from "node:crypto";
 import { Pool } from "pg";
+import { AccountError } from "./playerStore.js";
+import { getShopItem } from "./shopCatalog.js";
 
 export const POSTGRES_RUNTIME_DATABASE_URL = "OFFAZGAME_POSTGRES_DATABASE_URL";
+const SESSION_LIFETIME_MS = 30 * 24 * 60 * 60 * 1000;
 
 export class PostgresRuntimeError extends Error {
   constructor(code, message, options = {}) {
@@ -27,6 +31,43 @@ function firstPoolError(error) {
   if (typeof error.code === "string") return error.code;
   if (typeof error.message === "string") return "connection failed";
   return "unknown";
+}
+
+function normalizeCredentials(username, password) {
+  if (typeof username !== "string" || !/^[a-zA-Z0-9_]{3,20}$/.test(username.trim())) {
+    throw new AccountError("INVALID_USERNAME", "Usernames must be 3–20 letters, numbers, or underscores.");
+  }
+  if (typeof password !== "string" || password.length < 10 || password.length > 128) {
+    throw new AccountError("INVALID_PASSWORD", "Passwords must be 10–128 characters long.");
+  }
+  return { username: username.trim(), usernameKey: username.trim().toLocaleLowerCase("en-US") };
+}
+
+function tokenHash(token) {
+  return createHash("sha256").update(token).digest("hex");
+}
+
+function safeBigIntNumber(value, fieldName) {
+  if (value === null || value === undefined) return value;
+  const number = typeof value === "bigint" ? Number(value) : Number(value);
+  if (!Number.isSafeInteger(number)) {
+    throw new PostgresRuntimeError(
+      "POSTGRES_BIGINT_OUT_OF_RANGE",
+      `The PostgreSQL ${fieldName} value is outside the supported JavaScript integer range.`,
+    );
+  }
+  return number;
+}
+
+function publicPlayer(player) {
+  if (!player) return null;
+  return {
+    id: player.id,
+    username: player.username,
+    avatarUrl: player.avatar_url ?? null,
+    coins: safeBigIntNumber(player.coins ?? player.balance, "coin balance"),
+    createdAt: safeBigIntNumber(player.created_at, "created_at"),
+  };
 }
 
 export function readPostgresRuntimeConfig(environment = process.env) {
@@ -140,6 +181,7 @@ export class PostgresPlayerStore {
   } = {}) {
     this.now = now;
     this.pool = pool ?? createPostgresPool(config ?? readPostgresRuntimeConfig(), PoolImpl);
+    this.lifecycle = "new";
     this.initialized = false;
     this.closePromise = null;
     this.lastPoolError = null;
@@ -152,10 +194,22 @@ export class PostgresPlayerStore {
   }
 
   async initialize() {
-    if (this.initialized) return;
+    if (this.lifecycle === "ready") return;
+    if (this.lifecycle === "closing") {
+      throw new PostgresRuntimeError(
+        "POSTGRES_STORE_CLOSING",
+        "The PostgreSQL PlayerStore is closing and cannot be initialized.",
+      );
+    }
+    if (this.lifecycle === "closed") {
+      throw new PostgresRuntimeError(
+        "POSTGRES_STORE_CLOSED",
+        "The PostgreSQL PlayerStore is closed and cannot be initialized.",
+      );
+    }
+    let result;
     try {
-      await this.pool.query("SELECT 1");
-      this.initialized = true;
+      result = await this.pool.query("SELECT 1");
     } catch (error) {
       throw new PostgresRuntimeError(
         "POSTGRES_INITIALIZATION_FAILED",
@@ -163,26 +217,604 @@ export class PostgresPlayerStore {
         { cause: error },
       );
     }
+    if (this.lifecycle === "closing") {
+      throw new PostgresRuntimeError(
+        "POSTGRES_STORE_CLOSING",
+        "The PostgreSQL PlayerStore is closing and cannot be initialized.",
+      );
+    }
+    if (this.lifecycle === "closed") {
+      throw new PostgresRuntimeError(
+        "POSTGRES_STORE_CLOSED",
+        "The PostgreSQL PlayerStore is closed and cannot be initialized.",
+      );
+    }
+    this.lifecycle = "ready";
+    this.initialized = true;
+    return result;
   }
 
   async close() {
+    if (this.lifecycle === "closed") return;
     if (this.closePromise) return this.closePromise;
+
+    const previousLifecycle = this.lifecycle;
+    this.lifecycle = "closing";
     this.closePromise = (async () => {
+      if (typeof this.pool.end !== "function") {
+        this.lifecycle = previousLifecycle;
+        this.closePromise = null;
+        throw new PostgresRuntimeError("POSTGRES_POOL_INVALID", "The PostgreSQL pool cannot be shut down cleanly.");
+      }
+      try {
+        await this.pool.end();
+      } catch (error) {
+        this.lifecycle = previousLifecycle;
+        this.closePromise = null;
+        if (typeof this.pool.removeListener === "function") {
+          this.pool.removeListener("error", this.poolErrorHandler);
+        }
+        if (typeof this.pool.on === "function") {
+          this.pool.on("error", this.poolErrorHandler);
+        }
+        throw new PostgresRuntimeError(
+          "POSTGRES_POOL_SHUTDOWN_FAILED",
+          "The PostgreSQL pool could not be shut down cleanly.",
+          { cause: error },
+        );
+      }
       if (typeof this.pool.removeListener === "function") {
         this.pool.removeListener("error", this.poolErrorHandler);
       }
-      if (typeof this.pool.end !== "function") {
-        throw new PostgresRuntimeError("POSTGRES_POOL_INVALID", "The PostgreSQL pool cannot be shut down cleanly.");
-      }
-      await this.pool.end();
-      this.initialized = "closed";
-    })();
-    try {
-      await this.closePromise;
-    } catch (error) {
+      this.initialized = false;
+      this.lifecycle = "closed";
       this.closePromise = null;
+    })();
+    return this.closePromise;
+  }
+
+  async withTransaction(callback) {
+    if (typeof this.pool.connect === "function") {
+      const client = await this.pool.connect();
+      try {
+        await client.query("BEGIN");
+        try {
+          const result = await callback(client);
+          await client.query("COMMIT");
+          return result;
+        } catch (error) {
+          try {
+            await client.query("ROLLBACK");
+          } catch {
+            // Preserve the original application or database error.
+          }
+          throw error;
+        }
+      } finally {
+        client.release();
+      }
+    }
+
+    await this.pool.query("BEGIN");
+    try {
+      const result = await callback(this.pool);
+      await this.pool.query("COMMIT");
+      return result;
+    } catch (error) {
+      try {
+        await this.pool.query("ROLLBACK");
+      } catch {
+        // Preserve the original application or database error.
+      }
       throw error;
     }
+  }
+
+  async getPlayerCustomizationInternal(playerId, client) {
+    const result = await client.query(
+      "SELECT item_id AS \"itemId\" FROM public.player_equipped_items WHERE player_id = $1",
+      [playerId],
+    );
+    const customization = {};
+    for (const row of result.rows ?? []) {
+      const item = getShopItem(row.itemId);
+      if (item) customization[item.category] = item;
+    }
+    return customization;
+  }
+
+  async issueSessionInternal(playerId, client) {
+    const token = randomBytes(32).toString("base64url");
+    const now = safeBigIntNumber(this.now(), "created_at");
+    await client.query(
+      `INSERT INTO public.sessions(token_hash, player_id, expires_at, created_at)
+       VALUES ($1, $2, $3, $4)`,
+      [tokenHash(token), playerId, now + SESSION_LIFETIME_MS, now],
+    );
+    await client.query(
+      `INSERT INTO public.coin_wallets(player_id, balance, updated_at)
+       VALUES ($1, 0, $2)
+       ON CONFLICT (player_id) DO NOTHING`,
+      [playerId, now],
+    );
+    const playerResult = await client.query(
+      `SELECT p.id, p.username, p.avatar_url, p.created_at,
+              COALESCE(w.balance, 0) AS coins
+       FROM public.players p
+       LEFT JOIN public.coin_wallets w ON w.player_id = p.id
+       WHERE p.id = $1`,
+      [playerId],
+    );
+    const player = playerResult.rows[0];
+    if (!player) {
+      throw new AccountError("PLAYER_NOT_FOUND", "That player could not be found.");
+    }
+    return {
+      token,
+      player: {
+        ...publicPlayer(player),
+        customization: await this.getPlayerCustomizationInternal(playerId, client),
+      },
+    };
+  }
+
+  async createAccount({ username, password } = {}) {
+    const credentials = normalizeCredentials(username, password);
+    const id = randomUUID();
+    const salt = randomBytes(16).toString("hex");
+    const passwordHash = scryptSync(password, salt, 64).toString("hex");
+    const createdAt = safeBigIntNumber(this.now(), "created_at");
+
+    return this.withTransaction(async (client) => {
+      try {
+        await client.query(
+          `INSERT INTO public.players
+           (id, username, username_key, password_salt, password_hash, created_at)
+           VALUES ($1, $2, $3, $4, $5, $6)`,
+          [id, credentials.username, credentials.usernameKey, salt, passwordHash, createdAt],
+        );
+      } catch (error) {
+        if (error?.code === "23505") {
+          throw new AccountError("USERNAME_TAKEN", "That username is already registered.");
+        }
+        throw error;
+      }
+      return this.issueSessionInternal(id, client);
+    });
+  }
+
+  async login({ username, password } = {}) {
+    if (typeof username !== "string" || typeof password !== "string" || password.length > 128) {
+      throw new AccountError("INVALID_CREDENTIALS", "Username or password is incorrect.");
+    }
+    return this.withTransaction(async (client) => {
+      const playerResult = await client.query(
+        `SELECT id, username_key, password_salt, password_hash
+         FROM public.players
+         WHERE username_key = $1`,
+        [username.trim().toLocaleLowerCase("en-US")],
+      );
+      const player = playerResult.rows[0];
+      const candidate = scryptSync(password, player?.password_salt ?? "offazgame-invalid", 64);
+      const saved = Buffer.from(player?.password_hash ?? Buffer.alloc(64).toString("hex"), "hex");
+      if (!player || saved.length !== candidate.length || !timingSafeEqual(saved, candidate)) {
+        throw new AccountError("INVALID_CREDENTIALS", "Username or password is incorrect.");
+      }
+      return this.issueSessionInternal(player.id, client);
+    });
+  }
+
+  async issueSession(playerId) {
+    return this.withTransaction((client) => this.issueSessionInternal(playerId, client));
+  }
+
+  async getAccountForToken(token) {
+    if (typeof token !== "string" || token.length < 32 || token.length > 128) return null;
+    const result = await this.pool.query(
+      `SELECT p.id, p.username, p.avatar_url, p.created_at,
+              COALESCE(w.balance, 0) AS coins
+       FROM public.sessions s
+       JOIN public.players p ON p.id = s.player_id
+       LEFT JOIN public.coin_wallets w ON w.player_id = p.id
+       WHERE s.token_hash = $1 AND s.expires_at > $2`,
+      [tokenHash(token), safeBigIntNumber(this.now(), "expires_at")],
+    );
+    const player = result.rows[0];
+    if (!player) return null;
+    return {
+      ...publicPlayer(player),
+      customization: await this.getPlayerCustomizationInternal(player.id, this.pool),
+    };
+  }
+
+  async logout(token) {
+    if (typeof token === "string" && token.length <= 128) {
+      await this.pool.query(
+        "DELETE FROM public.sessions WHERE token_hash = $1",
+        [tokenHash(token)],
+      );
+    }
+  }
+
+  async getFriendIds(playerId) {
+    const result = await this.pool.query(
+      `SELECT CASE
+         WHEN player_low_id = $1 THEN player_high_id
+         ELSE player_low_id
+       END AS friend_id
+       FROM public.friendships
+       WHERE (player_low_id = $1 OR player_high_id = $1)
+         AND status = 'accepted'`,
+      [playerId],
+    );
+    return result.rows.map((row) => row.friend_id);
+  }
+
+  async getRelatedPlayerIds(playerId) {
+    const result = await this.pool.query(
+      `SELECT CASE
+         WHEN player_low_id = $1 THEN player_high_id
+         ELSE player_low_id
+       END AS player_id
+       FROM public.friendships
+       WHERE (player_low_id = $1 OR player_high_id = $1)
+         AND status IN ('pending', 'accepted')`,
+      [playerId],
+    );
+    return result.rows.map((row) => row.player_id);
+  }
+
+  async areFriends(playerId, otherPlayerId) {
+    const result = await this.pool.query(
+      `SELECT 1
+       FROM public.friendships
+       WHERE status = 'accepted'
+         AND ((player_low_id = $1 AND player_high_id = $2)
+           OR (player_low_id = $2 AND player_high_id = $1))`,
+      [playerId, otherPlayerId],
+    );
+    return result.rows.length > 0;
+  }
+
+  async decoratePlayerRowsInternal(players) {
+    if (!players.length) return [];
+    const ids = [...new Set(players.map((player) => player.id).filter(Boolean))];
+    const customizationById = new Map(ids.map((id) => [id, {}]));
+    if (ids.length > 0) {
+      const placeholders = ids.map((_, index) => `$${index + 1}`).join(", ");
+      const result = await this.pool.query(
+        `SELECT player_id AS "playerId", item_id AS "itemId"
+         FROM public.player_equipped_items
+         WHERE player_id IN (${placeholders})`,
+        ids,
+      );
+      for (const row of result.rows ?? []) {
+        const item = getShopItem(row.itemId);
+        if (item) customizationById.get(row.playerId)[item.category] = item;
+      }
+    }
+    return players.map((player) => {
+      const { avatar_url: avatarUrlFromDb, ...rest } = player;
+      return {
+        ...rest,
+        avatarUrl: player.avatarUrl ?? avatarUrlFromDb ?? null,
+        customization: customizationById.get(player.id) ?? {},
+      };
+    });
+  }
+
+  async searchPlayers(playerId, query, limit = 20) {
+    if (typeof query !== "string") throw new AccountError("INVALID_SEARCH", "Enter a username to search.");
+    const safeQuery = query.trim().slice(0, 40);
+    if (safeQuery.length < 2) return [];
+    const escaped = safeQuery.replace(/[\\%_]/g, "\\$&");
+    const safeLimit = Math.min(50, Math.max(1, limit));
+    const result = await this.pool.query(
+      `SELECT p.id, p.username, p.avatar_url, f.id AS "requestId",
+              p.last_seen_at AS "lastSeenAt",
+              CASE
+                WHEN f.status = 'accepted' THEN 'accepted'
+                WHEN f.status = 'pending' AND f.sender_id = $1 THEN 'outgoing'
+                WHEN f.status = 'pending' THEN 'incoming'
+                ELSE 'none'
+              END AS friendship
+       FROM public.players p
+       LEFT JOIN public.friendships f
+         ON f.player_low_id = CASE
+              WHEN p.id < $1 THEN p.id ELSE $1
+            END
+         AND f.player_high_id = CASE
+              WHEN p.id < $1 THEN $1 ELSE p.id
+            END
+         AND f.status IN ('pending', 'accepted')
+       WHERE p.id <> $1
+         AND p.username ILIKE $2 ESCAPE '\\'
+       ORDER BY lower(p.username) ASC, p.username ASC, p.id ASC
+       LIMIT $3`,
+      [playerId, `%${escaped}%`, safeLimit],
+    );
+    const lastSeenSafe = result.rows.map((row) => ({
+      ...row,
+      lastSeenAt: row.lastSeenAt === null || row.lastSeenAt === undefined
+        ? null
+        : safeBigIntNumber(row.lastSeenAt, "last_seen_at"),
+    }));
+    return this.decoratePlayerRowsInternal(lastSeenSafe);
+  }
+
+  async getFriends(playerId) {
+    const [friendsResult, incomingResult, outgoingResult] = await Promise.all([
+      this.pool.query(
+        `SELECT f.id AS "friendshipId", p.id, p.username, p.avatar_url,
+                p.last_seen_at AS "lastSeenAt", f.accepted_at AS "acceptedAt"
+         FROM public.friendships f
+         JOIN public.players p
+           ON p.id = CASE
+                WHEN f.player_low_id = $1 THEN f.player_high_id
+                ELSE f.player_low_id
+              END
+         WHERE (f.player_low_id = $1 OR f.player_high_id = $1)
+           AND f.status = 'accepted'
+         ORDER BY lower(p.username) ASC, p.username ASC, p.id ASC`,
+        [playerId],
+      ),
+      this.pool.query(
+        `SELECT f.id AS "requestId", p.id AS "playerId", p.username, p.avatar_url,
+                p.last_seen_at AS "lastSeenAt", f.created_at AS "createdAt"
+         FROM public.friendships f
+         JOIN public.players p ON p.id = f.sender_id
+         WHERE f.receiver_id = $1 AND f.status = 'pending'
+         ORDER BY f.created_at DESC, f.id DESC`,
+        [playerId],
+      ),
+      this.pool.query(
+        `SELECT f.id AS "requestId", p.id AS "playerId", p.username, p.avatar_url,
+                p.last_seen_at AS "lastSeenAt", f.created_at AS "createdAt"
+         FROM public.friendships f
+         JOIN public.players p
+           ON p.id = CASE
+                WHEN f.player_low_id = $1 THEN f.player_high_id
+                ELSE f.player_low_id
+              END
+         WHERE (f.player_low_id = $1 OR f.player_high_id = $1)
+           AND f.status = 'pending'
+           AND f.sender_id = $1
+         ORDER BY f.created_at DESC, f.id DESC`,
+        [playerId],
+      ),
+    ]);
+
+    const normalizeRows = (rows) => rows.map((row) => ({
+      ...row,
+      acceptedAt: row.acceptedAt === null || row.acceptedAt === undefined
+        ? null
+        : safeBigIntNumber(row.acceptedAt, "accepted_at"),
+      createdAt: row.createdAt === null || row.createdAt === undefined
+        ? null
+        : safeBigIntNumber(row.createdAt, "created_at"),
+      lastSeenAt: row.lastSeenAt === null || row.lastSeenAt === undefined
+        ? null
+        : safeBigIntNumber(row.lastSeenAt, "last_seen_at"),
+    }));
+
+    const friends = normalizeRows(friendsResult.rows);
+    const incoming = normalizeRows(incomingResult.rows).map((row) => ({ ...row, id: row.playerId }));
+    const outgoing = normalizeRows(outgoingResult.rows).map((row) => ({ ...row, id: row.playerId }));
+
+    return {
+      friends: await this.decoratePlayerRowsInternal(friends),
+      incoming: await this.decoratePlayerRowsInternal(incoming),
+      outgoing: await this.decoratePlayerRowsInternal(outgoing),
+    };
+  }
+
+  async requestFriend(playerId, targetId) {
+    if (typeof targetId !== "string" || targetId === playerId) {
+      throw new AccountError("INVALID_FRIEND", "Choose another registered player.");
+    }
+
+    return this.withTransaction(async (client) => {
+      const requesting = await client.query(
+        "SELECT 1 FROM public.players WHERE id = $1",
+        [playerId],
+      );
+      if (!requesting.rows.length) {
+        throw new AccountError("PLAYER_NOT_FOUND", "That player could not be found.");
+      }
+      const receiving = await client.query(
+        "SELECT 1 FROM public.players WHERE id = $1",
+        [targetId],
+      );
+      if (!receiving.rows.length) {
+        throw new AccountError("PLAYER_NOT_FOUND", "That player could not be found.");
+      }
+
+      const low = playerId < targetId ? playerId : targetId;
+      const high = playerId < targetId ? targetId : playerId;
+      let created = false;
+      let existing = await client.query(
+        `SELECT id, sender_id, receiver_id, status
+         FROM public.friendships
+         WHERE player_low_id = $1 AND player_high_id = $2
+         FOR UPDATE`,
+        [low, high],
+      );
+      let row = existing.rows[0];
+
+      if (!row) {
+        try {
+          row = (await client.query(
+            `INSERT INTO public.friendships
+             (id, player_low_id, player_high_id, sender_id, receiver_id,
+              status, created_at, updated_at, accepted_at)
+             VALUES ($1, $2, $3, $4, $5, 'pending', $6, $6, NULL)
+             ON CONFLICT (player_low_id, player_high_id) DO NOTHING
+             RETURNING id, sender_id, receiver_id, status`,
+            [randomUUID(), low, high, playerId, targetId, safeBigIntNumber(this.now(), "created_at")],
+          )).rows[0];
+        } catch (error) {
+          if (error?.code === "23505") row = null;
+          else throw error;
+        }
+        if (row) created = true;
+        if (!row) {
+          existing = await client.query(
+            `SELECT id, sender_id, receiver_id, status
+             FROM public.friendships
+             WHERE player_low_id = $1 AND player_high_id = $2
+             FOR UPDATE`,
+            [low, high],
+          );
+          row = existing.rows[0];
+        }
+      }
+
+      if (!row) {
+        throw new AccountError("PLAYER_NOT_FOUND", "That player could not be found.");
+      }
+      if (row.status === "accepted") {
+        return { status: "accepted", friendshipId: row.id, created: false };
+      }
+      if (row.status === "pending") {
+        if (row.sender_id !== playerId) {
+          const now = safeBigIntNumber(this.now(), "updated_at");
+          await client.query(
+            `UPDATE public.friendships
+             SET status = 'accepted', accepted_at = $1, updated_at = $1
+             WHERE id = $2`,
+            [now, row.id],
+          );
+          return { status: "accepted", friendshipId: row.id, created: false };
+        }
+        return { status: "pending", friendshipId: row.id, created };
+      }
+
+      const now = safeBigIntNumber(this.now(), "updated_at");
+      await client.query(
+        `UPDATE public.friendships
+         SET sender_id = $1, receiver_id = $2, status = 'pending',
+             created_at = $3, updated_at = $3, accepted_at = NULL
+         WHERE id = $4`,
+        [playerId, targetId, now, row.id],
+      );
+      return { status: "pending", friendshipId: row.id, created: true };
+    });
+  }
+
+  async acceptFriend(playerId, requestId) {
+    return this.withTransaction(async (client) => {
+      const request = await client.query(
+        `SELECT id, sender_id
+         FROM public.friendships
+         WHERE id = $1 AND receiver_id = $2 AND status = 'pending'
+         FOR UPDATE`,
+        [requestId, playerId],
+      );
+      if (!request.rows.length) {
+        throw new AccountError("REQUEST_NOT_FOUND", "That friend request is no longer available.");
+      }
+      const acceptedAt = safeBigIntNumber(this.now(), "accepted_at");
+      await client.query(
+        `UPDATE public.friendships
+         SET status = 'accepted', accepted_at = $1, updated_at = $1
+         WHERE id = $2`,
+        [acceptedAt, request.rows[0].id],
+      );
+      return {
+        status: "accepted",
+        friendshipId: request.rows[0].id,
+        playerId: request.rows[0].sender_id,
+      };
+    });
+  }
+
+  async cancelFriendRequest(playerId, requestId) {
+    return this.withTransaction(async (client) => {
+      const request = await client.query(
+        `SELECT id, receiver_id
+         FROM public.friendships
+         WHERE id = $1 AND sender_id = $2 AND status = 'pending'
+         FOR UPDATE`,
+        [requestId, playerId],
+      );
+      if (!request.rows.length) {
+        throw new AccountError("REQUEST_NOT_FOUND", "That sent request is no longer available.");
+      }
+      await client.query(
+        `UPDATE public.friendships
+         SET status = 'cancelled', updated_at = $1
+         WHERE id = $2`,
+        [safeBigIntNumber(this.now(), "updated_at"), request.rows[0].id],
+      );
+      return {
+        status: "cancelled",
+        friendshipId: request.rows[0].id,
+        playerId: request.rows[0].receiver_id,
+      };
+    });
+  }
+
+  async declineFriendRequest(playerId, requestId) {
+    return this.withTransaction(async (client) => {
+      const request = await client.query(
+        `SELECT id, sender_id
+         FROM public.friendships
+         WHERE id = $1 AND receiver_id = $2 AND status = 'pending'
+         FOR UPDATE`,
+        [requestId, playerId],
+      );
+      if (!request.rows.length) {
+        throw new AccountError("REQUEST_NOT_FOUND", "That incoming request is no longer available.");
+      }
+      await client.query(
+        `UPDATE public.friendships
+         SET status = 'declined', updated_at = $1
+         WHERE id = $2`,
+        [safeBigIntNumber(this.now(), "updated_at"), request.rows[0].id],
+      );
+      return {
+        status: "declined",
+        friendshipId: request.rows[0].id,
+        playerId: request.rows[0].sender_id,
+      };
+    });
+  }
+
+  async removeFriend(playerId, friendshipId) {
+    return this.withTransaction(async (client) => {
+      const relation = await client.query(
+        `SELECT player_low_id, player_high_id
+         FROM public.friendships
+         WHERE id = $1
+           AND status = 'accepted'
+           AND (player_low_id = $2 OR player_high_id = $2)
+         FOR UPDATE`,
+        [friendshipId, playerId],
+      );
+      if (!relation.rows.length) {
+        throw new AccountError("FRIEND_NOT_FOUND", "That friend connection could not be found.");
+      }
+      const result = await client.query(
+        `UPDATE public.friendships
+         SET status = 'removed', updated_at = $1
+         WHERE id = $2
+           AND status = 'accepted'
+           AND (player_low_id = $3 OR player_high_id = $3)
+         RETURNING id`,
+        [safeBigIntNumber(this.now(), "updated_at"), friendshipId, playerId],
+      );
+      if (!result.rows.length) {
+        throw new AccountError("FRIEND_NOT_FOUND", "That friend connection could not be found.");
+      }
+      const relationRow = relation.rows[0];
+      return {
+        removed: true,
+        friendshipId,
+        playerId: relationRow.player_low_id === playerId
+          ? relationRow.player_high_id
+          : relationRow.player_low_id,
+      };
+    });
   }
 
   poolErrorCode() {
