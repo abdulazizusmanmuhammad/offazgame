@@ -1,7 +1,7 @@
 import { createHash, randomBytes, randomUUID, scryptSync, timingSafeEqual } from "node:crypto";
 import { Pool } from "pg";
 import { AccountError } from "./playerStore.js";
-import { getShopItem } from "./shopCatalog.js";
+import { getShopItem, SHOP_CATEGORIES, SHOP_ITEMS } from "./shopCatalog.js";
 import { gameCatalog } from "./gameCatalog.js";
 
 export const POSTGRES_RUNTIME_DATABASE_URL = "OFFAZGAME_POSTGRES_DATABASE_URL";
@@ -131,6 +131,19 @@ export function readPostgresRuntimeConfig(environment = process.env) {
     connectionTimeoutMillis: positiveInteger(environment.POSTGRES_CONNECTION_TIMEOUT_MS, "POSTGRES_CONNECTION_TIMEOUT_MS", 10_000),
     statement_timeout: positiveInteger(environment.POSTGRES_STATEMENT_TIMEOUT_MS, "POSTGRES_STATEMENT_TIMEOUT_MS", 30_000),
   };
+}
+
+function utcPeriodStart(period, now) {
+  const date = new Date(now);
+  if (period === "weekly") {
+    const mondayOffset = (date.getUTCDay() + 6) % 7;
+    date.setUTCDate(date.getUTCDate() - mondayOffset);
+    date.setUTCHours(0, 0, 0, 0);
+  } else if (period === "monthly") {
+    date.setUTCDate(1);
+    date.setUTCHours(0, 0, 0, 0);
+  }
+  return period === "all-time" ? null : date.getTime();
 }
 
 export function createPostgresPool(config, PoolImpl = Pool) {
@@ -1387,6 +1400,364 @@ export class PostgresPlayerStore {
       points: safeBigIntNumber(match.points, "match points"),
       details: JSON.parse(savedDetails),
     }));
+  }
+
+  async updateLastSeen(playerId, timestamp = this.now()) {
+    await this.pool.query(
+      "UPDATE public.players SET last_seen_at = $1 WHERE id = $2",
+      [safeBigIntNumber(timestamp, "last_seen_at"), playerId],
+    );
+  }
+
+  async getLastSeen(playerId) {
+    const result = await this.pool.query(
+      "SELECT last_seen_at AS \"lastSeenAt\" FROM public.players WHERE id = $1",
+      [playerId],
+    );
+    if (!result.rows.length) return null;
+    return safeBigIntNumber(result.rows[0].lastSeenAt, "last_seen_at");
+  }
+
+  async getEquippedItemsForPlayers(playerIds) {
+    const ids = [...new Set(playerIds.filter((id) => typeof id === "string" && id))];
+    const result = new Map(ids.map((id) => [id, {}]));
+    if (!ids.length) return result;
+    const placeholders = ids.map((_, index) => `$${index + 1}`).join(", ");
+    const rows = await this.pool.query(
+      `SELECT player_id AS "playerId", item_id AS "itemId"
+       FROM public.player_equipped_items
+       WHERE player_id IN (${placeholders})`,
+      ids,
+    );
+    for (const row of rows.rows ?? []) {
+      const item = getShopItem(row.itemId);
+      if (item) result.get(row.playerId)[item.category] = item;
+    }
+    return result;
+  }
+
+  async getPlayerCustomization(playerId) {
+    const equipped = await this.getEquippedItemsForPlayers([playerId]);
+    return equipped.get(playerId) ?? {};
+  }
+
+  async decoratePlayerRows(players) {
+    if (!players.length) return [];
+    const customizationById = await this.getEquippedItemsForPlayers(
+      players.map((player) => player.id),
+    );
+    return players.map((player) => {
+      const { avatar_url: avatarUrlFromDb, ...rest } = player;
+      return {
+        ...rest,
+        avatarUrl: player.avatarUrl ?? avatarUrlFromDb ?? null,
+        customization: customizationById.get(player.id) ?? {},
+      };
+    });
+  }
+
+  async getShopSnapshot(playerId) {
+    const wallet = await this.getWallet(playerId);
+    const inventoryRows = await this.pool.query(
+      `SELECT item_id AS "itemId", purchased_at AS "purchasedAt"
+       FROM public.player_inventory
+       WHERE player_id = $1
+       ORDER BY purchased_at DESC, item_id`,
+      [playerId],
+    );
+    const inventory = inventoryRows.rows.map((row) => ({
+      ...getShopItem(row.itemId),
+      purchasedAt: safeBigIntNumber(row.purchasedAt, "purchased_at"),
+    }));
+    const ownedIds = new Set(inventoryRows.rows.map(({ itemId }) => itemId));
+    const equipped = await this.getPlayerCustomization(playerId);
+    const equippedIds = new Set(Object.values(equipped).map(({ id }) => id));
+    return {
+      wallet,
+      categories: SHOP_CATEGORIES,
+      catalog: SHOP_ITEMS.map((item) => ({
+        ...item,
+        owned: ownedIds.has(item.id),
+        equipped: equippedIds.has(item.id),
+      })),
+      inventory,
+      equipped,
+      dailyChallenges: await this.getDailyChallenges(playerId),
+      milestones: await this.getMilestones(playerId),
+    };
+  }
+
+  async equipShopItem(playerId, itemId) {
+    const item = getShopItem(itemId);
+    if (!item) throw new AccountError("ITEM_NOT_FOUND", "That shop item is unavailable.");
+    const equippedAt = safeBigIntNumber(this.now(), "equipped_at");
+
+    return this.withTransaction(async (client) => {
+      const owned = await client.query(
+        "SELECT 1 FROM public.player_inventory WHERE player_id = $1 AND item_id = $2",
+        [playerId, itemId],
+      );
+      if (!owned.rows.length) {
+        throw new AccountError("ITEM_NOT_OWNED", "Purchase this item before equipping it.");
+      }
+      await client.query(
+        `INSERT INTO public.player_equipped_items(player_id, category, item_id, equipped_at)
+         VALUES ($1, $2, $3, $4)
+         ON CONFLICT (player_id, category) DO UPDATE SET
+           item_id = EXCLUDED.item_id, equipped_at = EXCLUDED.equipped_at`,
+        [playerId, item.category, itemId, equippedAt],
+      );
+      return { customization: await this.getPlayerCustomization(playerId) };
+    });
+  }
+
+  async getLeaderboard({
+    gameId = "global", period = "all-time", friendsOnly = false, viewerId = null,
+    search = "", page = 1, pageSize = 20,
+  } = {}) {
+    const ALLOWED_PERIODS = new Set(["all-time", "weekly", "monthly"]);
+    if (!ALLOWED_PERIODS.has(period)) {
+      throw new AccountError("INVALID_FILTER", "Choose all-time, weekly, or monthly rankings.");
+    }
+    if (gameId !== "global" && !Object.hasOwn(gameCatalog, gameId)) {
+      throw new AccountError("INVALID_FILTER", "Choose a supported game.");
+    }
+    const start = utcPeriodStart(period, this.now());
+    const filters = [];
+    const params = [];
+    filters.push("m.finished_at <= $1");
+    params.push(safeBigIntNumber(this.now(), "finished_at"));
+    if (start !== null) {
+      filters.push(`m.finished_at >= $${params.length + 1}`);
+      params.push(start);
+    }
+    if (gameId !== "global") {
+      filters.push(`m.game_id = $${params.length + 1}`);
+      params.push(gameId);
+    }
+    if (friendsOnly) {
+      if (!viewerId) {
+        throw new AccountError("AUTH_REQUIRED", "Sign in to view your friends leaderboard.");
+      }
+      filters.push(`(mp.player_id = $${params.length + 1} OR mp.player_id IN (
+        SELECT CASE WHEN player_low_id = $${params.length + 2} THEN player_high_id ELSE player_low_id END
+        FROM public.friendships
+        WHERE (player_low_id = $${params.length + 3} OR player_high_id = $${params.length + 4})
+          AND status = 'accepted'
+      ))`);
+      params.push(viewerId, viewerId, viewerId, viewerId);
+    }
+    const safeSearch = typeof search === "string" ? search.trim().slice(0, 40) : "";
+    const escaped = safeSearch.replace(/[\\%_]/g, "\\$&");
+    let searchClause = "";
+    let searchParams = params;
+    if (safeSearch) {
+      filters.push(`p.username ILIKE $${params.length + 1} ESCAPE '\\\\'`);
+      searchParams = [...params, `%${escaped}%`];
+    }
+    const where = filters.length ? filters.join(" AND ") : "1 = 1";
+    const cteSql = `WITH aggregates AS (
+        SELECT mp.player_id,
+          SUM(mp.points) AS points,
+          SUM(CASE WHEN mp.outcome = 'win' THEN 1 ELSE 0 END) AS wins,
+          SUM(CASE WHEN mp.outcome = 'loss' THEN 1 ELSE 0 END) AS losses,
+          SUM(CASE WHEN mp.outcome = 'draw' THEN 1 ELSE 0 END) AS draws,
+          COUNT(*) AS matches
+        FROM public.match_players mp
+        JOIN public.matches m ON m.id = mp.match_id
+        WHERE ${where}
+        GROUP BY mp.player_id
+      ), ranked AS (
+        SELECT p.id, p.username, p.avatar_url,
+          a.wins, a.losses, a.draws, a.matches, a.points,
+          COALESCE(w.balance, 0) AS coins,
+          ROW_NUMBER() OVER (
+            ORDER BY a.points DESC, a.wins DESC, a.matches DESC,
+                     lower(p.username) ASC, p.username ASC, p.id ASC
+          ) AS position
+        FROM aggregates a
+        JOIN public.players p ON p.id = a.player_id
+        LEFT JOIN public.coin_wallets w ON w.player_id = p.id
+      )`;
+
+    const safePage = Number.isInteger(page) ? Math.max(1, page) : 1;
+    const safePageSize = Number.isInteger(pageSize) ? Math.min(50, Math.max(1, pageSize)) : 20;
+
+    const entriesResult = await this.pool.query(
+      `${cteSql}
+       SELECT *, ROUND(wins * 100.0 / NULLIF(matches, 0), 1) AS "winPercentage"
+       FROM ranked
+       ${searchClause ? `WHERE username ILIKE $${searchParams.length + 1} ESCAPE '\\\\'` : ""}
+       ORDER BY position
+       LIMIT $${searchParams.length + (safeSearch ? 2 : 1)} OFFSET $${searchParams.length + (safeSearch ? 3 : 2)}`,
+      safeSearch
+        ? [...searchParams, `%${escaped}%`, safePageSize, (safePage - 1) * safePageSize]
+        : [...searchParams, safePageSize, (safePage - 1) * safePageSize],
+    );
+
+    const countResult = await this.pool.query(
+      `${cteSql} SELECT COUNT(*) AS total FROM ranked${searchClause ? ` WHERE username ILIKE $${searchParams.length + 1} ESCAPE '\\\\'` : ""}`,
+      safeSearch ? [...searchParams, `%${escaped}%`] : searchParams,
+    );
+    const total = Number(countResult.rows[0]?.total ?? 0);
+
+    let currentPlayer = null;
+    if (viewerId) {
+      const currentResult = await this.pool.query(
+        `${cteSql} SELECT *, ROUND(wins * 100.0 / NULLIF(matches, 0), 1) AS "winPercentage" FROM ranked WHERE id = $${searchParams.length + (safeSearch ? 2 : 1)}`,
+        safeSearch ? [...searchParams, `%${escaped}%`, viewerId] : [...searchParams, viewerId],
+      );
+      currentPlayer = currentResult.rows[0] ?? null;
+    }
+
+    const entries = await this.decoratePlayerRows(
+      entriesResult.rows.map((row) => {
+        const { total: _total, ...entry } = row;
+        return {
+          ...entry,
+          winPercentage: entry.winPercentage ?? null,
+          points: safeBigIntNumber(entry.points, "points"),
+          wins: safeBigIntNumber(entry.wins, "wins"),
+          losses: safeBigIntNumber(entry.losses, "losses"),
+          draws: safeBigIntNumber(entry.draws, "draws"),
+          matches: safeBigIntNumber(entry.matches, "matches"),
+          coins: safeBigIntNumber(entry.coins, "coin balance"),
+        };
+      }),
+    );
+
+    let currentPlayerDecorated = null;
+    if (currentPlayer) {
+      currentPlayer = {
+        ...currentPlayer,
+        winPercentage: currentPlayer.winPercentage ?? null,
+        points: safeBigIntNumber(currentPlayer.points, "points"),
+        wins: safeBigIntNumber(currentPlayer.wins, "wins"),
+        losses: safeBigIntNumber(currentPlayer.losses, "losses"),
+        draws: safeBigIntNumber(currentPlayer.draws, "draws"),
+        matches: safeBigIntNumber(currentPlayer.matches, "matches"),
+        coins: safeBigIntNumber(currentPlayer.coins, "coin balance"),
+      };
+      [currentPlayerDecorated] = await this.decoratePlayerRows([currentPlayer]);
+    }
+
+    return {
+      gameId,
+      period,
+      periodStart: start,
+      page: safePage,
+      pageSize: safePageSize,
+      total,
+      entries,
+      currentPlayer: currentPlayerDecorated,
+    };
+  }
+
+  async getProfile(playerId, viewerId = null) {
+    const playerResult = await this.pool.query(
+      `SELECT p.id, p.username, p.avatar_url, p.created_at,
+              COALESCE(w.balance, 0) AS coins
+       FROM public.players p
+       LEFT JOIN public.coin_wallets w ON w.player_id = p.id
+       WHERE p.id = $1`,
+      [playerId],
+    );
+    const playerRow = playerResult.rows[0];
+    if (!playerRow) {
+      throw new AccountError("PLAYER_NOT_FOUND", "That player could not be found.");
+    }
+    const player = {
+      ...publicPlayer(playerRow),
+      customization: await this.getPlayerCustomization(playerId),
+    };
+
+    const totalsResult = await this.pool.query(
+      `SELECT scope_id, wins, losses, draws, matches, points
+       FROM public.ranking_totals
+       WHERE player_id = $1
+       ORDER BY scope_id`,
+      [playerId],
+    );
+    const totals = totalsResult.rows;
+    const global = totals.find(({ scope_id }) => scope_id === "global") ?? {
+      wins: 0, losses: 0, draws: 0, matches: 0, points: 0,
+    };
+    const gameStats = totals
+      .filter(({ scope_id }) => scope_id !== "global")
+      .map((row) => ({
+        gameId: row.scope_id,
+        wins: safeBigIntNumber(row.wins, "wins"),
+        losses: safeBigIntNumber(row.losses, "losses"),
+        draws: safeBigIntNumber(row.draws, "draws"),
+        matches: safeBigIntNumber(row.matches, "matches"),
+        points: safeBigIntNumber(row.points, "points"),
+        winPercentage: row.matches
+          ? Number(((Number(row.wins) * 100) / Number(row.matches)).toFixed(1))
+          : 0,
+      }));
+
+    const favouriteResult = await this.pool.query(
+      `SELECT m.game_id AS "gameId", COUNT(*) AS matches
+       FROM public.matches m
+       JOIN public.match_players mp ON mp.match_id = m.id
+       WHERE mp.player_id = $1
+       GROUP BY m.game_id
+       ORDER BY matches DESC, m.game_id ASC
+       LIMIT 1`,
+      [playerId],
+    );
+    const favourite = favouriteResult.rows[0] ?? null;
+
+    let friendship = { status: "none", requestId: null };
+    if (viewerId && viewerId !== playerId) {
+      const low = viewerId < playerId ? viewerId : playerId;
+      const high = viewerId < playerId ? playerId : viewerId;
+      const relationResult = await this.pool.query(
+        `SELECT id, status, sender_id
+         FROM public.friendships
+         WHERE player_low_id = $1 AND player_high_id = $2`,
+        [low, high],
+      );
+      const relation = relationResult.rows[0];
+      if (relation?.status === "accepted") {
+        friendship = { status: "accepted", requestId: relation.id };
+      } else if (relation?.status === "pending") {
+        friendship = {
+          status: relation.sender_id === viewerId ? "outgoing" : "incoming",
+          requestId: relation.id,
+        };
+      }
+    }
+
+    const ranking = (await this.getLeaderboard({
+      gameId: "global",
+      period: "all-time",
+      viewerId: playerId,
+      pageSize: 1,
+    })).currentPlayer;
+
+    const level = Math.floor(Number(global.points) / 100) + 1;
+    return {
+      player,
+      ranking: ranking?.position ?? null,
+      level,
+      levelProgress: Number(global.points) % 100,
+      coins: player.coins,
+      totals: {
+        wins: safeBigIntNumber(global.wins, "wins"),
+        losses: safeBigIntNumber(global.losses, "losses"),
+        draws: safeBigIntNumber(global.draws, "draws"),
+        matches: safeBigIntNumber(global.matches, "matches"),
+        winPercentage: global.matches
+          ? Number(((Number(global.wins) * 100) / Number(global.matches)).toFixed(1))
+          : 0,
+        points: safeBigIntNumber(global.points, "points"),
+      },
+      favouriteGameId: favourite?.gameId ?? null,
+      recentMatches: await this.getRecentMatches(playerId),
+      gameStats,
+      friendship,
+    };
   }
 
   poolErrorCode() {

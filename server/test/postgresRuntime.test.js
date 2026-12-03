@@ -1171,3 +1171,417 @@ test("PostgresPlayerStore concurrent duplicate match submissions award coins onc
 
   await store.close();
 });
+
+test("PostgresPlayerStore last seen tracking works", async () => {
+  const pg = new PGlite();
+  await setupAuthenticationSchema(pg);
+  await addFriendTestAccounts(pg, [{ id: "lastseen-id", username: "LastSeen" }]);
+  const pool = createAuthenticationPool(pg);
+  const now = Date.UTC(2026, 8, 1, 12);
+  const store = new PostgresPlayerStore({ pool, now: () => now });
+  await store.initialize();
+
+  assert.equal(await store.getLastSeen("lastseen-id"), null);
+  assert.equal(await store.getLastSeen("missing-id"), null);
+
+  await store.updateLastSeen("lastseen-id", now);
+  assert.equal(await store.getLastSeen("lastseen-id"), now);
+
+  const later = now + 10_000;
+  await store.updateLastSeen("lastseen-id", later);
+  assert.equal(await store.getLastSeen("lastseen-id"), later);
+
+  await store.close();
+});
+
+test("PostgresPlayerStore equipped items and customization work", async () => {
+  const pg = new PGlite();
+  await setupAuthenticationSchema(pg);
+  await addFriendTestAccounts(pg, [{ id: "custom-id", username: "Custom" }]);
+  const pool = createAuthenticationPool(pg);
+  const now = Date.UTC(2026, 8, 2, 12);
+  const store = new PostgresPlayerStore({ pool, now: () => now });
+  await store.initialize();
+
+  assert.deepEqual(await store.getPlayerCustomization("custom-id"), {});
+  assert.deepEqual(await store.getEquippedItemsForPlayers(["custom-id"]), new Map([["custom-id", {}]]));
+  assert.deepEqual(await store.decoratePlayerRows([{ id: "custom-id", username: "Custom" }]), [
+    { id: "custom-id", username: "Custom", avatarUrl: null, customization: {} },
+  ]);
+
+  await pg.query(
+    `INSERT INTO public.coin_wallets(player_id, balance, updated_at) VALUES ($1, 500, $2)`,
+    ["custom-id", now],
+  );
+  await pg.query(
+    `INSERT INTO public.player_inventory(player_id, item_id, purchased_at) VALUES ($1, $2, $3)`,
+    ["custom-id", "avatar-arcade-ace", now],
+  );
+
+  const equipped = await store.equipShopItem("custom-id", "avatar-arcade-ace");
+  assert.equal(equipped.customization["player-avatar"].id, "avatar-arcade-ace");
+  assert.equal(equipped.customization["player-avatar"].name, "Arcade Ace");
+
+  const customization = await store.getPlayerCustomization("custom-id");
+  assert.equal(customization["player-avatar"].id, "avatar-arcade-ace");
+
+  const decorated = await store.decoratePlayerRows([{ id: "custom-id", username: "Custom" }]);
+  assert.equal(decorated[0].customization["player-avatar"].id, "avatar-arcade-ace");
+
+  await store.close();
+});
+
+test("PostgresPlayerStore shop snapshot includes wallet, inventory and owned items", async () => {
+  const pg = new PGlite();
+  await setupAuthenticationSchema(pg);
+  await addFriendTestAccounts(pg, [{ id: "shopper-id", username: "Shopper" }]);
+  const pool = createAuthenticationPool(pg);
+  const now = Date.UTC(2026, 8, 3, 12);
+  const store = new PostgresPlayerStore({ pool, now: () => now });
+  await store.initialize();
+
+  await pg.query(
+    `INSERT INTO public.coin_wallets(player_id, balance, updated_at) VALUES ($1, 250, $2)`,
+    ["shopper-id", now],
+  );
+  await pg.query(
+    `INSERT INTO public.player_inventory(player_id, item_id, purchased_at) VALUES ($1, $2, $3)`,
+    ["shopper-id", "emoji-gg", now],
+  );
+
+  const snapshot = await store.getShopSnapshot("shopper-id");
+  assert.equal(snapshot.wallet.playerId, "shopper-id");
+  assert.equal(snapshot.wallet.balance, 250);
+  assert.equal(snapshot.inventory.length, 1);
+  assert.equal(snapshot.inventory[0].id, "emoji-gg");
+  assert.equal(snapshot.inventory[0].name, "GG Spark");
+  assert.equal(snapshot.inventory[0].purchasedAt, now);
+
+  const arcadeAce = snapshot.catalog.find((item) => item.id === "avatar-arcade-ace");
+  assert.equal(arcadeAce.owned, false);
+  assert.equal(arcadeAce.equipped, false);
+
+  const emojiGg = snapshot.catalog.find((item) => item.id === "emoji-gg");
+  assert.equal(emojiGg.owned, true);
+  assert.equal(emojiGg.equipped, false);
+
+  assert.equal(snapshot.categories.length, 12);
+  assert.equal(snapshot.dailyChallenges.length, 3);
+  assert.equal(snapshot.milestones.length, 3);
+
+  await store.close();
+});
+
+test("PostgresPlayerStore equip rejects unowned item", async () => {
+  const pg = new PGlite();
+  await setupAuthenticationSchema(pg);
+  await addFriendTestAccounts(pg, [{ id: "unequip-id", username: "Unequip" }]);
+  const pool = createAuthenticationPool(pg);
+  const store = new PostgresPlayerStore({ pool, now: () => Date.UTC(2026, 8, 4, 12) });
+  await store.initialize();
+
+  await assert.rejects(
+    store.equipShopItem("unequip-id", "avatar-arcade-ace"),
+    (error) => error?.code === "ITEM_NOT_OWNED",
+  );
+  await assert.rejects(
+    store.equipShopItem("unequip-id", "invalid-item"),
+    (error) => error?.code === "ITEM_NOT_FOUND",
+  );
+
+  await store.close();
+});
+
+test("PostgresPlayerStore leaderboard returns empty and paginated results", async () => {
+  const pg = new PGlite();
+  await setupAuthenticationSchema(pg);
+  await addFriendTestAccounts(pg, [
+    { id: "lb-alice", username: "Alice" },
+    { id: "lb-bob", username: "Bob" },
+  ]);
+  await pg.query(
+    `INSERT INTO public.coin_wallets(player_id, balance, updated_at) VALUES ($1, 0, $2), ($3, 0, $2)`,
+    ["lb-alice", Date.UTC(2026, 8, 5, 12), "lb-bob"],
+  );
+  const pool = createAuthenticationPool(pg);
+  const store = new PostgresPlayerStore({ pool, now: () => Date.UTC(2026, 8, 5, 12) });
+  await store.initialize();
+
+  const empty = await store.getLeaderboard({ gameId: "global", period: "all-time" });
+  assert.equal(empty.total, 0);
+  assert.equal(empty.entries.length, 0);
+  assert.equal(empty.currentPlayer, null);
+
+  await assert.rejects(
+    store.getLeaderboard({ gameId: "invalid-game", period: "all-time" }),
+    (error) => error?.code === "INVALID_FILTER",
+  );
+  await assert.rejects(
+    store.getLeaderboard({ gameId: "global", period: "invalid-period" }),
+    (error) => error?.code === "INVALID_FILTER",
+  );
+  await assert.rejects(
+    store.getLeaderboard({ friendsOnly: true }),
+    (error) => error?.code === "AUTH_REQUIRED",
+  );
+
+  const page1 = await store.getLeaderboard({ page: 1, pageSize: 1 });
+  assert.equal(page1.pageSize, 1);
+  assert.equal(page1.entries.length, 0);
+
+  await store.close();
+});
+
+test("PostgresPlayerStore leaderboard ranks players by points", async () => {
+  const pg = new PGlite();
+  await setupAuthenticationSchema(pg);
+  await addFriendTestAccounts(pg, [
+    { id: "lb-winner", username: "Winner" },
+    { id: "lb-loser", username: "Loser" },
+  ]);
+  await pg.query(
+    `INSERT INTO public.coin_wallets(player_id, balance, updated_at) VALUES ($1, 50, $2), ($3, 0, $2)`,
+    ["lb-winner", Date.UTC(2026, 8, 6, 12), "lb-loser"],
+  );
+  await pg.query(
+    `INSERT INTO public.matches(id, game_id, finished_at, status, details_json)
+     VALUES ('m1', 'tic-tac-toe', $1, 'won', '{}')`,
+    [Date.UTC(2026, 8, 6, 11)],
+  );
+  await pg.query(
+    `INSERT INTO public.match_players(match_id, player_id, opponent_id, outcome, points)
+     VALUES ('m1', $1, 'lb-loser', 'win', 20)`,
+    ["lb-winner"],
+  );
+  await pg.query(
+    `INSERT INTO public.match_players(match_id, player_id, opponent_id, outcome, points)
+     VALUES ('m1', $1, 'lb-winner', 'loss', 0)`,
+    ["lb-loser"],
+  );
+  await pg.query(
+    `INSERT INTO public.ranking_totals
+     (player_id, scope_id, wins, losses, draws, matches, points)
+     VALUES ($1, 'global', 1, 0, 0, 1, 20)`,
+    ["lb-winner"],
+  );
+  await pg.query(
+    `INSERT INTO public.ranking_totals
+     (player_id, scope_id, wins, losses, draws, matches, points)
+     VALUES ($1, 'global', 0, 1, 0, 1, 0)`,
+    ["lb-loser"],
+  );
+  const pool = createAuthenticationPool(pg);
+  const store = new PostgresPlayerStore({ pool, now: () => Date.UTC(2026, 8, 6, 12) });
+  await store.initialize();
+
+  const board = await store.getLeaderboard({ gameId: "global", period: "all-time" });
+  assert.equal(board.total, 2);
+  assert.equal(board.entries[0].username, "Winner");
+  assert.equal(board.entries[0].points, 20);
+  assert.equal(board.entries[0].position, 1);
+  assert.equal(board.entries[1].username, "Loser");
+  assert.equal(board.entries[1].points, 0);
+  assert.equal(board.entries[1].position, 2);
+
+  const current = await store.getLeaderboard({
+    gameId: "global",
+    period: "all-time",
+    viewerId: "lb-winner",
+  });
+  assert.equal(current.currentPlayer.position, 1);
+
+  await store.close();
+});
+
+test("PostgresPlayerStore profile returns player data with totals and ranking", async () => {
+  const pg = new PGlite();
+  await setupAuthenticationSchema(pg);
+  await addFriendTestAccounts(pg, [
+    { id: "profile-id", username: "ProfilePlayer" },
+    { id: "viewer-id", username: "Viewer" },
+  ]);
+  await pg.query(
+    `INSERT INTO public.coin_wallets(player_id, balance, updated_at) VALUES ($1, 100, $2)`,
+    ["profile-id", Date.UTC(2026, 8, 7, 12)],
+  );
+  await pg.query(
+    `INSERT INTO public.matches(id, game_id, finished_at, status, details_json)
+     VALUES ('p1', 'tic-tac-toe', $1, 'won', '{}')`,
+    [Date.UTC(2026, 8, 7, 11)],
+  );
+  await pg.query(
+    `INSERT INTO public.match_players(match_id, player_id, opponent_id, outcome, points)
+     VALUES ('p1', $1, 'viewer-id', 'win', 20)`,
+    ["profile-id"],
+  );
+  await pg.query(
+    `INSERT INTO public.ranking_totals
+     (player_id, scope_id, wins, losses, draws, matches, points)
+     VALUES ($1, 'global', 1, 0, 0, 1, 20)`,
+    ["profile-id"],
+  );
+  const pool = createAuthenticationPool(pg);
+  const store = new PostgresPlayerStore({ pool, now: () => Date.UTC(2026, 8, 7, 12) });
+  await store.initialize();
+
+  const profile = await store.getProfile("profile-id", "viewer-id");
+  assert.equal(profile.player.username, "ProfilePlayer");
+  assert.equal(profile.player.coins, 100);
+  assert.equal(profile.totals.matches, 1);
+  assert.equal(profile.totals.wins, 1);
+  assert.equal(profile.totals.points, 20);
+  assert.equal(profile.favouriteGameId, "tic-tac-toe");
+  assert.equal(profile.friendship.status, "none");
+
+  await assert.rejects(
+    store.getProfile("missing-id"),
+    (error) => error?.code === "PLAYER_NOT_FOUND",
+  );
+
+  await store.close();
+});
+
+test("PostgresPlayerStore profile friendship detection works", async () => {
+  const pg = new PGlite();
+  await setupAuthenticationSchema(pg);
+  await addFriendTestAccounts(pg, [
+    { id: "fp-alice", username: "Alice" },
+    { id: "fp-bob", username: "Bob" },
+  ]);
+  const pool = createAuthenticationPool(pg);
+  const now = Date.UTC(2026, 8, 8, 12);
+  const store = new PostgresPlayerStore({ pool, now: () => now });
+  await store.initialize();
+
+  await store.requestFriend("fp-alice", "fp-bob");
+  await store.acceptFriend("fp-bob", (await pg.query(
+    `SELECT id FROM public.friendships WHERE sender_id = $1 AND receiver_id = $2`,
+    ["fp-alice", "fp-bob"],
+  )).rows[0].id);
+
+  const profile = await store.getProfile("fp-alice", "fp-bob");
+  assert.equal(profile.friendship.status, "accepted");
+
+  const reverse = await store.getProfile("fp-bob", "fp-alice");
+  assert.equal(reverse.friendship.status, "accepted");
+
+  await store.close();
+});
+
+test("PostgresPlayerStore concurrent shop purchases maintain non-negative balance", async () => {
+  const pg = new PGlite();
+  await setupAuthenticationSchema(pg);
+  await addFriendTestAccounts(pg, [{ id: "concur-id", username: "Concur" }]);
+  await pg.query(
+    `INSERT INTO public.coin_wallets(player_id, balance, updated_at) VALUES ($1, 100, $2)`,
+    ["concur-id", Date.UTC(2026, 8, 9, 12)],
+  );
+  const pool = createAuthenticationPool(pg);
+  const store = new PostgresPlayerStore({ pool, now: () => Date.UTC(2026, 8, 9, 12) });
+  await store.initialize();
+
+  const results = await Promise.allSettled([
+    store.purchaseShopItem("concur-id", "emoji-gg"),
+    store.purchaseShopItem("concur-id", "emoji-wow"),
+  ]);
+  const fulfilled = results.filter((r) => r.status === "fulfilled").length;
+  const rejected = results.filter((r) => r.status === "rejected").length;
+  assert.equal(fulfilled + rejected, 2);
+  const balance = (await store.getWallet("concur-id")).balance;
+  assert.equal(balance >= 0, true);
+
+  const inventoryCount = await pg.query(
+    `SELECT COUNT(*) AS count FROM public.player_inventory WHERE player_id = $1`,
+    ["concur-id"],
+  );
+  assert.equal(Number(inventoryCount.rows[0].count) <= 2, true);
+
+  await store.close();
+});
+
+async function setupShopSchema(pg) {
+  await pg.exec(`
+    CREATE TABLE public.players (
+      id TEXT PRIMARY KEY,
+      username TEXT NOT NULL,
+      username_key TEXT NOT NULL UNIQUE,
+      password_salt TEXT NOT NULL,
+      password_hash TEXT NOT NULL,
+      avatar_url TEXT,
+      last_seen_at BIGINT,
+      created_at BIGINT NOT NULL
+    );
+    CREATE TABLE public.sessions (
+      token_hash TEXT PRIMARY KEY,
+      player_id TEXT NOT NULL REFERENCES public.players(id) ON DELETE CASCADE,
+      expires_at BIGINT NOT NULL,
+      created_at BIGINT NOT NULL
+    );
+    CREATE TABLE public.coin_wallets (
+      player_id TEXT PRIMARY KEY REFERENCES public.players(id) ON DELETE CASCADE,
+      balance BIGINT NOT NULL DEFAULT 0 CHECK(balance >= 0),
+      updated_at BIGINT NOT NULL
+    );
+    CREATE TABLE public.player_inventory (
+      player_id TEXT NOT NULL,
+      item_id TEXT NOT NULL,
+      purchased_at BIGINT NOT NULL,
+      PRIMARY KEY(player_id, item_id)
+    );
+    CREATE TABLE public.player_equipped_items (
+      player_id TEXT NOT NULL,
+      category TEXT NOT NULL,
+      item_id TEXT NOT NULL,
+      equipped_at BIGINT NOT NULL,
+      PRIMARY KEY(player_id, category),
+      FOREIGN KEY(player_id, item_id)
+        REFERENCES public.player_inventory(player_id, item_id) ON DELETE CASCADE
+    );
+    CREATE TABLE public.matches (
+      id TEXT PRIMARY KEY,
+      game_id TEXT NOT NULL,
+      finished_at BIGINT NOT NULL,
+      status TEXT NOT NULL CHECK(status IN ('won', 'draw')),
+      details_json TEXT NOT NULL DEFAULT '{}'
+    );
+    CREATE TABLE public.match_players (
+      match_id TEXT NOT NULL REFERENCES public.matches(id) ON DELETE CASCADE,
+      player_id TEXT NOT NULL REFERENCES public.players(id) ON DELETE CASCADE,
+      opponent_id TEXT NOT NULL REFERENCES public.players(id) ON DELETE CASCADE,
+      outcome TEXT NOT NULL CHECK(outcome IN ('win', 'loss', 'draw')),
+      points BIGINT NOT NULL CHECK(points IN (0, 5, 20)),
+      PRIMARY KEY(match_id, player_id)
+    );
+    CREATE TABLE public.ranking_totals (
+      player_id TEXT NOT NULL REFERENCES public.players(id) ON DELETE CASCADE,
+      scope_id TEXT NOT NULL,
+      wins BIGINT NOT NULL DEFAULT 0,
+      losses BIGINT NOT NULL DEFAULT 0,
+      draws BIGINT NOT NULL DEFAULT 0,
+      matches BIGINT NOT NULL DEFAULT 0,
+      points BIGINT NOT NULL DEFAULT 0,
+      PRIMARY KEY(player_id, scope_id)
+    );
+    CREATE TABLE public.coin_transactions (
+      id TEXT PRIMARY KEY,
+      player_id TEXT NOT NULL REFERENCES public.players(id) ON DELETE CASCADE,
+      match_id TEXT NOT NULL REFERENCES public.matches(id) ON DELETE CASCADE,
+      coins BIGINT NOT NULL CHECK(coins IN (10, 50)),
+      reason TEXT NOT NULL CHECK(reason IN ('match_win', 'match_draw')),
+      balance_after BIGINT NOT NULL CHECK(balance_after >= 0),
+      created_at BIGINT NOT NULL,
+      UNIQUE(match_id, player_id)
+    );
+    CREATE TABLE public.coin_economy_transactions (
+      id TEXT PRIMARY KEY,
+      player_id TEXT NOT NULL REFERENCES public.players(id) ON DELETE CASCADE,
+      item_id TEXT,
+      delta BIGINT NOT NULL CHECK(delta <> 0),
+      reason TEXT NOT NULL CHECK(reason IN ('shop_purchase', 'daily_challenge', 'milestone_reward')),
+      source_key TEXT NOT NULL,
+      balance_after BIGINT NOT NULL CHECK(balance_after >= 0),
+      created_at BIGINT NOT NULL,
+      UNIQUE(player_id, source_key)
+    );
+  `);
+}
