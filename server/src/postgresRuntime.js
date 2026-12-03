@@ -2,6 +2,7 @@ import { createHash, randomBytes, randomUUID, scryptSync, timingSafeEqual } from
 import { Pool } from "pg";
 import { AccountError } from "./playerStore.js";
 import { getShopItem } from "./shopCatalog.js";
+import { gameCatalog } from "./gameCatalog.js";
 
 export const POSTGRES_RUNTIME_DATABASE_URL = "OFFAZGAME_POSTGRES_DATABASE_URL";
 const SESSION_LIFETIME_MS = 30 * 24 * 60 * 60 * 1000;
@@ -1203,6 +1204,189 @@ export class PostgresPlayerStore {
         milestone,
       };
     });
+  }
+
+  async recordCompletedMatch({ matchId, gameId, finishedAt, participants, status, details = {} } = {}) {
+    if (typeof matchId !== "string" || !matchId || !Object.hasOwn(gameCatalog, gameId)) {
+      throw new AccountError("INVALID_MATCH", "The completed match data is invalid.");
+    }
+    if (!details || typeof details !== "object" || Array.isArray(details)) {
+      throw new AccountError("INVALID_MATCH", "Match details are invalid.");
+    }
+    const detailsJson = JSON.stringify(details);
+    if (detailsJson.length > 16_384) {
+      throw new AccountError("INVALID_MATCH", "Match details are too large to save.");
+    }
+    const validParticipantCount = Array.isArray(participants)
+      && participants.length >= 2
+      && participants.length <= (["ludo", "snake-and-ladders", "car-racing"].includes(gameId) ? 4 : 2);
+    if (!Number.isSafeInteger(finishedAt) || !["won", "draw"].includes(status) || !validParticipantCount) {
+      throw new AccountError("INVALID_MATCH", "The completed match data is invalid.");
+    }
+
+    const players = participants.map((participant) => ({
+      id: participant?.playerId,
+      outcome: participant?.outcome,
+      points: participant?.outcome === "win" ? 20 : participant?.outcome === "draw" ? 5 : 0,
+      coins: participant?.outcome === "win" ? 50 : participant?.outcome === "draw" ? 10 : 0,
+      coinReason: participant?.outcome === "win" ? "match_win" : participant?.outcome === "draw" ? "match_draw" : null,
+    }));
+    if (players.some(({ id }) => !id) || new Set(players.map(({ id }) => id)).size !== players.length) {
+      throw new AccountError("INVALID_MATCH", "A ranked match requires different registered players.");
+    }
+    const validOutcomes = status === "draw"
+      ? players.every(({ outcome }) => outcome === "draw")
+      : players.filter(({ outcome }) => outcome === "win").length === 1
+        && players.filter(({ outcome }) => outcome === "loss").length === players.length - 1;
+    if (!validOutcomes) {
+      throw new AccountError("INVALID_MATCH", "Match results do not form a valid win or draw.");
+    }
+
+    return this.withTransaction(async (client) => {
+      const existing = await client.query(
+        "SELECT 1 FROM public.matches WHERE id = $1 FOR UPDATE",
+        [matchId],
+      );
+      if (existing.rows.length) return false;
+
+      for (const player of players) {
+        const playerRow = await client.query(
+          "SELECT 1 FROM public.players WHERE id = $1",
+          [player.id],
+        );
+        if (!playerRow.rows.length) {
+          throw new AccountError("INVALID_MATCH", "Ranked matches require registered players.");
+        }
+      }
+
+      const matchInsert = await client.query(
+        `INSERT INTO public.matches(id, game_id, finished_at, status, details_json)
+         VALUES ($1, $2, $3, $4, $5)
+         ON CONFLICT (id) DO NOTHING
+         RETURNING id`,
+        [matchId, gameId, safeBigIntNumber(finishedAt, "finished_at"), status, detailsJson],
+      );
+      if (!matchInsert.rows.length) return false;
+
+      for (const player of players) {
+        const opponent = players.find((candidate) => candidate.id !== player.id && (
+          player.outcome === "win" ? candidate.outcome === "loss" : candidate.outcome === "win"
+        )) ?? players.find((candidate) => candidate.id !== player.id);
+        await client.query(
+          `INSERT INTO public.match_players(match_id, player_id, opponent_id, outcome, points)
+           VALUES ($1, $2, $3, $4, $5)
+           ON CONFLICT (match_id, player_id) DO NOTHING`,
+          [matchId, player.id, opponent.id, player.outcome, player.points],
+        );
+
+        for (const scopeId of ["global", gameId]) {
+          await client.query(
+            `INSERT INTO public.ranking_totals
+             (player_id, scope_id, wins, losses, draws, matches, points)
+             VALUES ($1, $2, $3, $4, $5, 1, $6)
+             ON CONFLICT (player_id, scope_id) DO UPDATE SET
+               wins = public.ranking_totals.wins + EXCLUDED.wins,
+               losses = public.ranking_totals.losses + EXCLUDED.losses,
+               draws = public.ranking_totals.draws + EXCLUDED.draws,
+               matches = public.ranking_totals.matches + 1,
+               points = public.ranking_totals.points + EXCLUDED.points`,
+            [
+              player.id,
+              scopeId,
+              player.outcome === "win" ? 1 : 0,
+              player.outcome === "loss" ? 1 : 0,
+              player.outcome === "draw" ? 1 : 0,
+              player.points,
+            ],
+          );
+          const totals = await client.query(
+            "SELECT points FROM public.ranking_totals WHERE player_id = $1 AND scope_id = $2",
+            [player.id, scopeId],
+          );
+          const pointsAfter = safeBigIntNumber(totals.rows[0]?.points, "ranking points");
+          await client.query(
+            `INSERT INTO public.ranking_history
+             (match_id, player_id, scope_id, outcome, points_awarded, points_after, created_at)
+             VALUES ($1, $2, $3, $4, $5, $6, $7)
+             ON CONFLICT (match_id, player_id, scope_id) DO NOTHING`,
+            [
+              matchId,
+              player.id,
+              scopeId,
+              player.outcome,
+              player.points,
+              pointsAfter,
+              safeBigIntNumber(finishedAt, "created_at"),
+            ],
+          );
+        }
+
+        if (player.coins > 0) {
+          await client.query(
+            `INSERT INTO public.coin_wallets(player_id, balance, updated_at)
+             VALUES ($1, 0, $2)
+             ON CONFLICT (player_id) DO NOTHING`,
+            [player.id, safeBigIntNumber(finishedAt, "updated_at")],
+          );
+          const reward = await client.query(
+            `INSERT INTO public.coin_transactions
+             (id, player_id, match_id, coins, reason, balance_after, created_at)
+             VALUES ($1, $2, $3, $4, $5, 0, $6)
+             ON CONFLICT (match_id, player_id) DO NOTHING
+             RETURNING id`,
+            [randomUUID(), player.id, matchId, player.coins, player.coinReason, safeBigIntNumber(finishedAt, "created_at")],
+          );
+          if (reward.rows.length) {
+            const wallet = await client.query(
+              `SELECT balance
+               FROM public.coin_wallets
+               WHERE player_id = $1
+               FOR UPDATE`,
+              [player.id],
+            );
+            if (!wallet.rows.length) {
+              throw new AccountError("PLAYER_NOT_FOUND", "That player could not be found.");
+            }
+            const balanceAfter = safeBigIntNumber(wallet.rows[0].balance, "coin balance") + player.coins;
+            await client.query(
+              `UPDATE public.coin_wallets
+               SET balance = $1, updated_at = $2
+               WHERE player_id = $3`,
+              [balanceAfter, safeBigIntNumber(finishedAt, "updated_at"), player.id],
+            );
+            await client.query(
+              `UPDATE public.coin_transactions
+               SET balance_after = $1
+               WHERE match_id = $2 AND player_id = $3`,
+              [balanceAfter, matchId, player.id],
+            );
+          }
+        }
+      }
+      return true;
+    });
+  }
+
+  async getRecentMatches(playerId, limit = 12) {
+    const result = await this.pool.query(
+      `SELECT m.id, m.game_id AS "gameId", m.finished_at AS "finishedAt",
+              m.details_json AS "detailsJson", mine.outcome, mine.points,
+              opponent.id AS "opponentId", opponent.username AS "opponentUsername",
+              opponent.avatar_url AS "opponentAvatarUrl"
+       FROM public.match_players mine
+       JOIN public.matches m ON m.id = mine.match_id
+       JOIN public.players opponent ON opponent.id = mine.opponent_id
+       WHERE mine.player_id = $1
+       ORDER BY m.finished_at DESC, m.id DESC
+       LIMIT $2`,
+      [playerId, Math.min(30, Math.max(1, limit))],
+    );
+    return result.rows.map(({ detailsJson: savedDetails, ...match }) => ({
+      ...match,
+      finishedAt: safeBigIntNumber(match.finishedAt, "finished_at"),
+      points: safeBigIntNumber(match.points, "match points"),
+      details: JSON.parse(savedDetails),
+    }));
   }
 
   poolErrorCode() {

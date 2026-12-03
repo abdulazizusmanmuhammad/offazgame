@@ -396,6 +396,16 @@ async function setupAuthenticationSchema(pg) {
       points BIGINT NOT NULL DEFAULT 0,
       PRIMARY KEY(player_id, scope_id)
     );
+    CREATE TABLE public.ranking_history (
+      match_id TEXT NOT NULL REFERENCES public.matches(id) ON DELETE CASCADE,
+      player_id TEXT NOT NULL REFERENCES public.players(id) ON DELETE CASCADE,
+      scope_id TEXT NOT NULL,
+      outcome TEXT NOT NULL,
+      points_awarded BIGINT NOT NULL,
+      points_after BIGINT NOT NULL,
+      created_at BIGINT NOT NULL,
+      PRIMARY KEY(match_id, player_id, scope_id)
+    );
     CREATE TABLE public.coin_transactions (
       id TEXT PRIMARY KEY,
       player_id TEXT NOT NULL REFERENCES public.players(id) ON DELETE CASCADE,
@@ -950,6 +960,214 @@ test("PostgresPlayerStore transaction rollback and leaderboard history ordering"
     [["Bob", 80], ["Alice", 20]],
   );
   assert.equal(leaderboard.total, 2);
+
+  await store.close();
+});
+
+test("PostgresPlayerStore records matches once and preserves rewards and history", async () => {
+  const pg = new PGlite();
+  await setupAuthenticationSchema(pg);
+  await addFriendTestAccounts(pg, [
+    { id: "winner-id", username: "Winner" },
+    { id: "loser-id", username: "Loser" },
+  ]);
+  await pg.query(
+    "INSERT INTO public.coin_wallets(player_id, balance, updated_at) VALUES ($1, 0, $2), ($3, 0, $2)",
+    ["winner-id", Date.UTC(2026, 6, 1, 12), "loser-id"],
+  );
+  const pool = createAuthenticationPool(pg);
+  const store = new PostgresPlayerStore({ pool, now: () => Date.UTC(2026, 6, 1, 12) });
+  await store.initialize();
+
+  const match = {
+    matchId: "match-one",
+    gameId: "tic-tac-toe",
+    finishedAt: Date.UTC(2026, 6, 1, 11),
+    status: "won",
+    details: { winner: "winner-id" },
+    participants: [
+      { playerId: "winner-id", outcome: "win" },
+      { playerId: "loser-id", outcome: "loss" },
+    ],
+  };
+  assert.equal(await store.recordCompletedMatch(match), true);
+  assert.equal(await store.recordCompletedMatch(match), false);
+  assert.equal(await store.recordCompletedMatch(match), false);
+
+  assert.equal((await store.getWallet("winner-id")).balance, 50);
+  assert.equal((await store.getWallet("loser-id")).balance, 0);
+  assert.equal((await store.getCoinHistory("winner-id")).length, 1);
+  assert.equal(Number((await pg.query(
+    "SELECT COUNT(*) AS count FROM public.coin_transactions WHERE match_id = $1",
+    ["match-one"],
+  )).rows[0].count), 1);
+  assert.equal(Number((await pg.query(
+    "SELECT COUNT(*) AS count FROM public.ranking_history WHERE match_id = $1",
+    ["match-one"],
+  )).rows[0].count), 4);
+
+  const history = await store.getRecentMatches("winner-id");
+  assert.equal(history.length, 1);
+  assert.equal(history[0].id, "match-one");
+  assert.equal(history[0].gameId, "tic-tac-toe");
+  assert.equal(history[0].opponentId, "loser-id");
+  assert.equal(history[0].outcome, "win");
+  assert.equal(history[0].points, 20);
+  assert.deepEqual(history[0].details, { winner: "winner-id" });
+
+  await store.close();
+});
+
+test("PostgresPlayerStore validates match outcomes, participants and player IDs", async () => {
+  const pg = new PGlite();
+  await setupAuthenticationSchema(pg);
+  await addFriendTestAccounts(pg, [
+    { id: "alice-id", username: "Alice" },
+    { id: "bob-id", username: "Bob" },
+  ]);
+  const pool = createAuthenticationPool(pg);
+  const store = new PostgresPlayerStore({ pool, now: () => Date.UTC(2026, 6, 2, 12) });
+  await store.initialize();
+
+  await assert.rejects(
+    store.recordCompletedMatch({
+      matchId: "abandoned",
+      gameId: "tic-tac-toe",
+      finishedAt: Date.UTC(2026, 6, 2, 11),
+      status: "abandoned",
+      participants: [
+        { playerId: "alice-id", outcome: "win" },
+        { playerId: "bob-id", outcome: "loss" },
+      ],
+    }),
+    (error) => error?.code === "INVALID_MATCH",
+  );
+  await assert.rejects(
+    store.recordCompletedMatch({
+      matchId: "self-opponent",
+      gameId: "tic-tac-toe",
+      finishedAt: Date.UTC(2026, 6, 2, 11),
+      status: "won",
+      participants: [
+        { playerId: "alice-id", outcome: "win" },
+        { playerId: "alice-id", outcome: "loss" },
+      ],
+    }),
+    (error) => error?.code === "INVALID_MATCH",
+  );
+  await assert.rejects(
+    store.recordCompletedMatch({
+      matchId: "missing-player",
+      gameId: "tic-tac-toe",
+      finishedAt: Date.UTC(2026, 6, 2, 11),
+      status: "won",
+      participants: [
+        { playerId: "alice-id", outcome: "win" },
+        { playerId: "missing-id", outcome: "loss" },
+      ],
+    }),
+    (error) => error?.code === "INVALID_MATCH",
+  );
+  await assert.rejects(
+    store.recordCompletedMatch({
+      matchId: "invalid-outcome",
+      gameId: "tic-tac-toe",
+      finishedAt: Date.UTC(2026, 6, 2, 11),
+      status: "won",
+      participants: [
+        { playerId: "alice-id", outcome: "loss" },
+        { playerId: "bob-id", outcome: "loss" },
+      ],
+    }),
+    (error) => error?.code === "INVALID_MATCH",
+  );
+
+  await store.close();
+});
+
+test("PostgresPlayerStore supports draw matches, ordering and pagination", async () => {
+  const pg = new PGlite();
+  await setupAuthenticationSchema(pg);
+  await addFriendTestAccounts(pg, [
+    { id: "alice-id", username: "Alice" },
+    { id: "bob-id", username: "Bob" },
+  ]);
+  await pg.query(
+    "INSERT INTO public.coin_wallets(player_id, balance, updated_at) VALUES ($1, 0, $2), ($3, 0, $2)",
+    ["alice-id", Date.UTC(2026, 6, 3, 12), "bob-id"],
+  );
+  const pool = createAuthenticationPool(pg);
+  const store = new PostgresPlayerStore({ pool, now: () => Date.UTC(2026, 6, 3, 12) });
+  await store.initialize();
+
+  await store.recordCompletedMatch({
+    matchId: "older-match",
+    gameId: "tic-tac-toe",
+    finishedAt: Date.UTC(2026, 6, 3, 10),
+    status: "draw",
+    details: { rounds: 3 },
+    participants: [
+      { playerId: "alice-id", outcome: "draw" },
+      { playerId: "bob-id", outcome: "draw" },
+    ],
+  });
+  await store.recordCompletedMatch({
+    matchId: "newer-match",
+    gameId: "tic-tac-toe",
+    finishedAt: Date.UTC(2026, 6, 3, 11),
+    status: "draw",
+    details: { rounds: 5 },
+    participants: [
+      { playerId: "alice-id", outcome: "draw" },
+      { playerId: "bob-id", outcome: "draw" },
+    ],
+  });
+
+  assert.equal((await store.getWallet("alice-id")).balance, 20);
+  const history = await store.getRecentMatches("alice-id", 30);
+  assert.deepEqual(history.map(({ id }) => id), ["newer-match", "older-match"]);
+  assert.equal((await store.getRecentMatches("alice-id", 1)).length, 1);
+  assert.equal((await store.getRecentMatches("missing-id", 12)).length, 0);
+
+  await store.close();
+});
+
+test("PostgresPlayerStore concurrent duplicate match submissions award coins once", async () => {
+  const pg = new PGlite();
+  await setupAuthenticationSchema(pg);
+  await addFriendTestAccounts(pg, [
+    { id: "winner-id", username: "Winner" },
+    { id: "loser-id", username: "Loser" },
+  ]);
+  await pg.query(
+    "INSERT INTO public.coin_wallets(player_id, balance, updated_at) VALUES ($1, 0, $2), ($3, 0, $2)",
+    ["winner-id", Date.UTC(2026, 6, 4, 12), "loser-id"],
+  );
+  const pool = createAuthenticationPool(pg);
+  const store = new PostgresPlayerStore({ pool, now: () => Date.UTC(2026, 6, 4, 12) });
+  await store.initialize();
+
+  const match = {
+    matchId: "concurrent-match",
+    gameId: "chess",
+    finishedAt: Date.UTC(2026, 6, 4, 11),
+    status: "won",
+    participants: [
+      { playerId: "winner-id", outcome: "win" },
+      { playerId: "loser-id", outcome: "loss" },
+    ],
+  };
+  const results = await Promise.all([
+    store.recordCompletedMatch(match),
+    store.recordCompletedMatch(match),
+  ]);
+  assert.equal(results.filter((result) => result === true).length, 1);
+  assert.equal(results.filter((result) => result === false).length, 1);
+  assert.equal((await store.getWallet("winner-id")).balance, 50);
+  assert.equal(Number((await pg.query(
+    "SELECT COUNT(*) AS count FROM public.coin_transactions WHERE match_id = $1",
+    ["concurrent-match"],
+  )).rows[0].count), 1);
 
   await store.close();
 });
